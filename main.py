@@ -2497,7 +2497,7 @@ async def _kapso_guardar_pago_credito(ident: dict, numero: str, datos: dict) -> 
         numero,
         f"✅ Crédito cargado: *{cantidad} cuotas* de *{moneda} {_miles(importe_cuota)}* ({freq_label})\n"
         f"🏦 {beneficiario}\n"
-        f"📅 1ra: {_wa_fecha_corta(p['fecha_primera'])}\n"
+        f"📅 1ra: {_wa_fecha_corta(fecha_primera.isoformat())}\n"
         f"💰 Total: *{moneda} {_miles(total)}*{alerta_txt}"
     )
 
