@@ -2616,7 +2616,17 @@ async def _kapso_texto_libre(ident: dict, numero: str, texto: str,
 
     # Un gasto con un producto que se parece a uno conocido pero no es igual:
     # preguntamos antes de cargarlo mal.
-    if (not saltar_parecidos and _wa_puede(ident, "gastos", "editar")
+    # Excepción: si el texto habla claramente de un ACTIVO AMORTIZABLE
+    # (sembradora, tractor, cosechadora, vida útil, amortizar, etc.),
+    # saltamos el fuzzy-match para no confundir "sembradora" con "sembrada"
+    # ni "cosechadora" con "cosecha" — esos activos van al flujo de
+    # `activos_amortizables`, no a laboreo.
+    _parece_activo = bool(re.search(
+        r"\b(pulverizadora|tractor|cosechadora|sembradora|camioneta|"
+        r"camion|maquinaria|herramienta|silo|galp(ó|o)n|vida\s+(ú|u)til|"
+        r"amortiz)\b", n))
+    if (not saltar_parecidos and not _parece_activo
+            and _wa_puede(ident, "gastos", "editar")
             and (_RE_GASTO.search(n) or _parsear_plata(texto))
             and not _rubro_por_texto(texto)[1]):
         parecido = _producto_parecido(texto, ident.get("campos") or [])
