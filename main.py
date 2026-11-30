@@ -2560,6 +2560,13 @@ _PALABRAS_COMUNES = {
     "cargar", "quiero", "anota", "anotar", "ayer", "hoy", "semana", "mañana", "manana",
     "litros", "kilos", "bolsas", "bidon", "bidones", "contratista", "fletero", "prueba",
     "hola", "buenas", "gracias", "quedo", "bien", "termine", "llovio", "llovieron",
+    # Rubros top-level: nunca deben fuzzy-matchear con un producto puntual
+    # (p.ej. "herbicidas" vs "herbicida"). Son categorías de gasto.
+    "herbicida", "herbicidas", "fungicida", "fungicidas", "insecticida", "insecticidas",
+    "fertilizante", "fertilizantes", "semilla", "semillas",
+    # Palabras consulta/tiempo frecuentes
+    "cuanto", "cuánto", "cuanta", "cuánta", "donde", "dónde", "año", "ano", "anio",
+    "mes", "meses", "años", "aprox", "aproximadamente", "total", "resumen",
 }
 _ALIAS = {"datos": {}, "ts": 0.0}
 
