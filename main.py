@@ -1884,11 +1884,14 @@ async def _kapso_invitar_crear(ident: dict, numero: str, rol_ui: str,
         try: _wa_dir_invalidar()
         except Exception: pass
         # Link wa.me: al tocarlo se abre WhatsApp con el chat del bot y un
-        # mensaje pre-llenado. Cuando el operario aprieta enviar, el flujo de
-        # invitación pendiente lo reconoce por su número y le responde con el
-        # link de registro de la app. Flujo "zero-click" para el operario.
+        # mensaje pre-llenado QUE INCLUYE EL TOKEN DE INVITACIÓN. Cuando el
+        # operario aprieta enviar, el bot extrae el token del mensaje y busca
+        # la invitación exacta — así dos admins distintos pueden invitar al
+        # mismo número sin que se pisen: cada link trae su propio token.
         nombre_dueno = (ident.get("nombre") or "").strip().split(" ")[0]
-        saludo = f"Hola! Me sumo al equipo de {nombre_dueno}" if nombre_dueno else "Hola! Me sumaron al equipo"
+        saludo = (f"Hola! Me sumo al equipo de {nombre_dueno}."
+                  if nombre_dueno else "Hola! Me sumo al equipo.")
+        saludo += f"\nCódigo: {token}"
         wa_link = f"https://wa.me/{KAPSO_BOT_WA_NUMBER}?text=" + urllib.parse.quote(saludo)
         await kapso.enviar_texto(
             numero,
@@ -8002,29 +8005,58 @@ async def _kapso_procesar(m) -> None:
     ident = await _wa_identificar(numero)
     asyncio.create_task(_wa_log_mensaje(ident, numero, m))
     if not ident:
-        # Caso especial: hay una invitación pendiente asignada a este número.
-        # El admin ya cargó el teléfono del operario desde el bot; cuando ese
-        # operario escribe por primera vez le mandamos el link de invitación
-        # directamente — sin que el admin tenga que forwardearselo a mano.
+        # Caso especial: hay una invitación pendiente para este número.
+        # Buscamos de dos formas:
+        #   1. Por TOKEN si el mensaje trae uno (formato "Código: <token hex>")
+        #      — es lo más confiable porque identifica unívocamente qué admin
+        #      invitó, incluso si dos admins distintos invitaron al mismo
+        #      número. Es el flujo wa.me generado por el bot.
+        #   2. Por telefono_asignado como fallback — útil si el operario llegó
+        #      por otro camino (p.ej. le pasaron el link web directo).
+        invs_vivas = []
         try:
-            numero_norm = kapso.normalizar_numero(numero)
-            invs = await _sb_get("invitaciones", {
-                "telefono_asignado": f"eq.{numero_norm}",
-                "usado": "is.false",
-                "select": "token,owner_id,rol,expira_en",
-                "order": "creado_en.desc",
-                "limit": "1",
-            }) if numero_norm else []
+            texto_in = (m.texto or "")
+            tok_match = re.search(r"(?:c(?:ó|o)digo|token|inv)\s*:\s*([a-f0-9]{16})",
+                                  texto_in, re.IGNORECASE)
+            if tok_match:
+                tok = tok_match.group(1).lower()
+                invs = await _sb_get("invitaciones", {
+                    "token": f"eq.{tok}",
+                    "usado": "is.false",
+                    "select": "token,owner_id,rol,expira_en,telefono_asignado",
+                    "limit": "1",
+                }) or []
+                # Al reconocer por token, aprovecho para fijar telefono_asignado
+                # al número que escribe — así si el operario re-escribe sin el
+                # código, igual lo reconocemos (y actualizamos si estaba otro).
+                if invs:
+                    numero_norm_now = kapso.normalizar_numero(numero)
+                    if numero_norm_now and invs[0].get("telefono_asignado") != numero_norm_now:
+                        try: await _sb_patch(f"invitaciones?token=eq.{tok}",
+                                             {"telefono_asignado": numero_norm_now})
+                        except Exception: pass
+                    invs_vivas = invs
+            if not invs_vivas:
+                numero_norm = kapso.normalizar_numero(numero)
+                invs = await _sb_get("invitaciones", {
+                    "telefono_asignado": f"eq.{numero_norm}",
+                    "usado": "is.false",
+                    "select": "token,owner_id,rol,expira_en,telefono_asignado",
+                    "order": "creado_en.desc",
+                    "limit": "1",
+                }) if numero_norm else []
+                invs_vivas = invs or []
             # Filtra expiradas (si la columna tiene valor, comparamos con ahora).
             ahora = datetime.now(AR_TZ)
-            invs_vivas = []
-            for i in (invs or []):
+            filtradas = []
+            for i in invs_vivas:
                 exp = i.get("expira_en")
                 try:
                     if not exp or datetime.fromisoformat(exp.replace("Z","+00:00")) > ahora:
-                        invs_vivas.append(i)
+                        filtradas.append(i)
                 except Exception:
-                    invs_vivas.append(i)
+                    filtradas.append(i)
+            invs_vivas = filtradas
             if invs_vivas:
                 inv = invs_vivas[0]
                 owners = await _sb_get("perfiles", {
