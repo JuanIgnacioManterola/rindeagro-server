@@ -8958,6 +8958,8 @@ async def dev_simular_bot(request: Request):
     if not (texto or accion) or not numero:
         raise HTTPException(status_code=400, detail="faltan (texto|accion) o numero")
 
+    global _sb_post, _sb_patch, _sb_delete, _sb_upsert
+
     await _SIMULAR_LOCK.acquire()
     # Reset del estado conversacional antes del test — para aislar casos de
     # prueba independientes. Default true; pasar reset_conv=false para
@@ -8994,8 +8996,7 @@ async def dev_simular_bot(request: Request):
     async def mock_marcar_leido(mid, escribiendo=False):
         return True
 
-    # Patches de _sb_* para dry-run selectivo.
-    global _sb_post, _sb_patch, _sb_delete, _sb_upsert
+    # Patches de _sb_* para dry-run selectivo. `global` ya declarado arriba.
     orig_sb_post, orig_sb_patch, orig_sb_delete, orig_sb_upsert = (
         _sb_post, _sb_patch, _sb_delete, _sb_upsert)
 
