@@ -929,6 +929,83 @@ async def _kapso_pedir_distribucion_estructura(
     return True
 
 
+async def _kapso_pedir_distribucion_activo(
+    ident: dict, numero: str, datos: dict
+) -> bool:
+    """
+    Pregunta a qué campo(s) prorratear la amortización del activo. Mismo
+    patrón que `_kapso_pedir_distribucion_estructura` pero el resultado va
+    a `activos_amortizables.distribuir_config`:
+      - 1 campo cargado → se asigna ahí sin preguntar (config={campos:[id]})
+      - "todos"          → distribuir_config = null (prorrateo a todos por ha)
+      - "uno" / "varios" → distribuir_config = '{"campos":[ids]}'
+    """
+    campos = ident.get("campos") or []
+    if not campos:
+        return False
+    a = datos.get("activo") or {}
+    valor = float(a.get("valor_compra_usd") or 0)
+    vida = int(a.get("vida_util_anos") or 0)
+    desc = (a.get("descripcion") or "").strip()
+    amort = (valor / vida) if vida else 0
+    resumen = f"🚜 *{desc or 'Activo'}*\n💰 USD {_num(valor)}"
+    if vida:
+        resumen += f" · vida útil {vida} años"
+    if amort:
+        resumen += f"\n📉 Amortización anual: USD {_num(round(amort, 2))}"
+
+    # Un solo campo del user: se asigna ahí sin preguntar.
+    if len(campos) == 1:
+        a["distribuir_config"] = json.dumps({"campos": [campos[0]["id"]]})
+        datos["activo"] = a
+        await _kapso_guardar_activo(ident, numero, datos)
+        return True
+
+    await _wa_set_conv(numero, "k_activo_distribucion", datos)
+    await kapso.enviar_botones(
+        numero,
+        f"{resumen}\n\n¿A qué campo(s) prorrateo la amortización?",
+        [
+            ("dist_a:uno", "📍 Un solo campo"),
+            ("dist_a:varios", "📂 Varios campos"),
+            ("dist_a:todos", "🌍 Todos (por ha)"),
+        ],
+    )
+    return True
+
+
+async def _kapso_pedir_multi_seleccion_campos_activo(
+    ident: dict, numero: str, datos: dict
+) -> None:
+    """Multi-selección para activo amortizable: mismo patrón que estructura
+    pero el estado destino es `k_activo_multi_pick`."""
+    campos = ident.get("campos") or []
+    lineas = []
+    for i, c in enumerate(campos, start=1):
+        sub = []
+        if c.get("hectareas"):
+            sub.append(f"{_num(c['hectareas'])} ha")
+        if c.get("cultivo"):
+            sub.append(str(c["cultivo"]))
+        extra = f" _({' · '.join(sub)})_" if sub else ""
+        lineas.append(f"*{i}.* {c['nombre']}{extra}")
+    lista_txt = "\n".join(lineas)
+    pregunta = (
+        "📂 *Elegí los campos a los que prorrateo la amortización.*\n"
+        "⚠️ WhatsApp no deja tildar varios de una lista. Mandame los "
+        "números separados por coma en UN solo mensaje.\n\n"
+        f"{lista_txt}\n\n"
+        "Ejemplos:\n"
+        "  • `1, 3, 5` → los campos 1, 3 y 5\n"
+        "  • `erlicher, fraga` → por nombre\n"
+        "  • `todos` → todos los campos\n\n"
+        "Para salir escribí `cancelar`."
+    )
+    datos["multi_lista_ids"] = [c["id"] for c in campos]
+    await _wa_set_conv(numero, "k_activo_multi_pick", datos)
+    await kapso.enviar_texto(numero, pregunta)
+
+
 async def _kapso_pedir_multi_seleccion_campos(
     ident: dict, numero: str, datos: dict
 ) -> None:
@@ -3220,6 +3297,96 @@ async def _kapso_flujo(ident: dict, numero: str, m, conv: dict) -> None:
         datos["gasto_estructura"] = g
         datos.pop("multi_lista_ids", None)
         await _kapso_guardar_gasto_estructura(ident, numero, datos)
+        return
+
+    if estado == "k_activo_distribucion":
+        a = datos.get("activo") or {}
+        if accion == "dist_a:uno":
+            await _kapso_pedir_campo(ident, numero, "k_activo_campo", datos,
+                                     "¿A qué campo prorrateo la amortización?")
+            return
+        if accion == "dist_a:varios":
+            await _kapso_pedir_multi_seleccion_campos_activo(ident, numero, datos)
+            return
+        if accion == "dist_a:todos":
+            # Prorrateo entre TODOS los campos por hectáreas.
+            a["distribuir_config"] = None
+            datos["activo"] = a
+            await _kapso_guardar_activo(ident, numero, datos)
+            return
+        await kapso.enviar_texto(numero, "Tocá una opción para seguir.")
+        return
+
+    if estado == "k_activo_campo":
+        campo = _wa_resolver_campo_fuzzy(
+            ident, texto or "",
+            accion.split(":", 1)[1] if accion.startswith("campo:") else None)
+        if not campo:
+            await kapso.enviar_texto(
+                numero, "No encontré ese campo. Decime el nombre o tocá la lista.")
+            return
+        a = datos.get("activo") or {}
+        a["distribuir_config"] = json.dumps({"campos": [campo["id"]]})
+        datos["activo"] = a
+        await _kapso_guardar_activo(ident, numero, datos)
+        return
+
+    if estado == "k_activo_multi_pick":
+        campos_user = ident.get("campos") or []
+        lista_ids = datos.get("multi_lista_ids") or [c["id"] for c in campos_user]
+        ids_to_campo = {c["id"]: c for c in campos_user}
+        campos_ordenados = [ids_to_campo[i] for i in lista_ids if i in ids_to_campo]
+
+        t = (texto or "").strip().lower()
+        if t in ("cancelar", "cancel", "salir", "no", "nada"):
+            await _wa_clear_conv(numero)
+            await kapso.enviar_texto(
+                numero, "Cancelado. Mandame el activo de nuevo cuando quieras.")
+            return
+        if t in ("todos", "todo", "todos los campos", "a todos"):
+            a = datos.get("activo") or {}
+            a["distribuir_config"] = None
+            datos["activo"] = a
+            datos.pop("multi_lista_ids", None)
+            await _kapso_guardar_activo(ident, numero, datos)
+            return
+
+        tokens = [p.strip() for p in re.split(r"[,\n/;]|\s+y\s+", texto or "") if p.strip()]
+        elegidos_ids: list[str] = []
+        no_encontrados: list[str] = []
+        for tk in tokens:
+            if tk.isdigit():
+                idx = int(tk) - 1
+                if 0 <= idx < len(campos_ordenados):
+                    cid = campos_ordenados[idx]["id"]
+                    if cid not in elegidos_ids:
+                        elegidos_ids.append(cid)
+                    continue
+                no_encontrados.append(tk)
+                continue
+            c = _buscar_campo(tk, campos_user)
+            if c and c["id"] not in elegidos_ids:
+                elegidos_ids.append(c["id"])
+            elif not c:
+                no_encontrados.append(tk)
+
+        if not elegidos_ids:
+            await kapso.enviar_texto(
+                numero,
+                "No pude identificar ningún campo. Probá con los números "
+                "de la lista (ej: `1, 3`) o con los nombres.")
+            return
+        if no_encontrados:
+            await kapso.enviar_texto(
+                numero,
+                f"⚠️ No encontré: {', '.join(no_encontrados)}. Igual sigo con "
+                f"los {len(elegidos_ids)} que sí matchearon.")
+
+        a = datos.get("activo") or {}
+        a["distribuir_config"] = json.dumps({"campos": elegidos_ids})
+        datos["activo"] = a
+        datos.pop("multi_lista_ids", None)
+        await _kapso_guardar_activo(ident, numero, datos)
         return
 
     if estado == "k_gasto_multi_pick":
@@ -6020,15 +6187,32 @@ async def _kapso_guardar_activo(ident: dict, numero: str, datos: dict) -> None:
     }
     if a.get("fecha_compra"):
         payload["fecha_compra"] = a["fecha_compra"]
+    # distribuir_config: null → prorrateo a TODOS los campos por ha.
+    # {"campos":[ids]} → se prorratea solo entre esos.
+    if a.get("distribuir_config") is not None:
+        payload["distribuir_config"] = a["distribuir_config"]
     await _sb_post("activos_amortizables", payload)
     await _wa_clear_conv(numero)
     amort = payload["valor_compra_usd"] / payload["vida_util_anos"] if payload["vida_util_anos"] else 0
+    # Scope para el mensaje de confirmación.
+    scope_txt = "todos los campos (por ha)"
+    try:
+        cfg = json.loads(a.get("distribuir_config") or "null") or {}
+        ids = cfg.get("campos") or []
+        if ids:
+            nombres = [c.get("nombre") or "?" for c in (ident.get("campos") or [])
+                       if c.get("id") in ids]
+            if nombres:
+                scope_txt = ", ".join(nombres) + (" (por ha)" if len(nombres) > 1 else "")
+    except Exception:
+        pass
     await kapso.enviar_texto(
         numero,
         f"🚜 Activo cargado.\n"
         f"📝 {payload['descripcion']}\n"
         f"💰 USD {_miles(payload['valor_compra_usd'])} · vida útil {payload['vida_util_anos']} años\n"
-        f"📉 Amortización anual: USD {_miles(round(amort, 2))}")
+        f"📉 Amortización anual: USD {_miles(round(amort, 2))}\n"
+        f"🌾 Se prorratea en: {scope_txt}")
 
 
 def _wa_resolver_campo_consulta(ident: dict, intencion: dict) -> dict | None:
@@ -7156,7 +7340,10 @@ async def _kapso_aplicar_intencion(ident: dict, numero: str, intencion: dict,
             "vida_util_anos": int(intencion.get("vida_util_anos") or 10),
             "fecha_compra": intencion.get("fecha_venc") or datetime.now(AR_TZ).date().isoformat(),
         }}
-        await _kapso_guardar_activo(ident, numero, datos)
+        # Primero pregunta a qué campo(s) prorratear la amortización.
+        # Si hay 1 solo campo cargado, se asigna sin preguntar.
+        if not await _kapso_pedir_distribucion_activo(ident, numero, datos):
+            await _kapso_guardar_activo(ident, numero, datos)
         return True
 
     if accion in ("completar_tarea", "iniciar_tarea", "nota_tarea"):
@@ -7904,8 +8091,10 @@ async def _kapso_procesar(m) -> None:
             await _wa_clear_conv(numero)
             return
         if accion == "act_ok":
-            await _kapso_guardar_activo(
-                ident, numero, {"activo": datos_tmp.get("activo_ocr")})
+            datos_act = {"activo": datos_tmp.get("activo_ocr")}
+            # Primero pregunta a qué campo(s) prorratear la amortización.
+            if not await _kapso_pedir_distribucion_activo(ident, numero, datos_act):
+                await _kapso_guardar_activo(ident, numero, datos_act)
         else:
             await _wa_clear_conv(numero)
             await kapso.enviar_texto(numero, "Listo, no cargué el activo. 👌")
