@@ -1845,17 +1845,21 @@ async def _kapso_invitar_inicio(ident: dict, numero: str, nombre: str = "") -> N
     )
 
 
-async def _kapso_invitar_crear(ident: dict, numero: str, rol_ui: str, datos: dict) -> None:
+async def _kapso_invitar_crear(ident: dict, numero: str, rol_ui: str,
+                               datos: dict, telefono: str | None = None) -> None:
     import secrets
     rol_db, preset = ROLES_INVITACION.get(rol_ui, ROLES_INVITACION["operario"])
     token = secrets.token_hex(8)
 
-    creada = await _sb_post("invitaciones", {
+    payload = {
         "token": token,
         "owner_id": ident["owner_id"],
         "rol": rol_db,
         "permisos": PERMISOS_PRESETS[preset],
-    })
+    }
+    if telefono:
+        payload["telefono_asignado"] = telefono
+    creada = await _sb_post("invitaciones", payload)
     await _wa_clear_conv(numero)
 
     if not creada:
@@ -1867,12 +1871,25 @@ async def _kapso_invitar_crear(ident: dict, numero: str, rol_ui: str, datos: dic
     descripcion = ("ve y completa las tareas que le asignás, y carga gastos y lluvias. No ve números del negocio."
                    if rol_ui == "operario" else
                    "accede a todo, incluidos los números de rentabilidad.")
-    await kapso.enviar_texto(
-        numero,
-        f"Listo. Este es el link para {quien} 👇\n\n{link}\n\n"
-        f"*{rol_ui.capitalize()}:* {descripcion}\n\n"
-        "Reenviáselo. Cuando lo abra queda en tu equipo. Vence en 7 días.",
-    )
+    if telefono:
+        # Invalidamos el directorio para que `telefono` matchee en el próximo
+        # mensaje entrante (evita el escaneo por mensaje y no espera al TTL).
+        try: _wa_dir_invalidar()
+        except Exception: pass
+        await kapso.enviar_texto(
+            numero,
+            f"Listo. Mandale este link a {quien} ({telefono}) 👇\n\n{link}\n\n"
+            f"*{rol_ui.capitalize()}:* {descripcion}\n\n"
+            f"Cuando lo abra queda en tu equipo. Y si escribe al bot desde "
+            f"{telefono}, ya lo voy a reconocer. Vence en 7 días.",
+        )
+    else:
+        await kapso.enviar_texto(
+            numero,
+            f"Listo. Este es el link para {quien} 👇\n\n{link}\n\n"
+            f"*{rol_ui.capitalize()}:* {descripcion}\n\n"
+            "Reenviáselo. Cuando lo abra queda en tu equipo. Vence en 7 días.",
+        )
 
 
 # ── Insumos (stock) ───────────────────────────
@@ -3857,7 +3874,39 @@ async def _kapso_flujo(ident: dict, numero: str, m, conv: dict) -> None:
         if rol_ui not in ROLES_INVITACION:
             await kapso.enviar_texto(numero, "Tocá una de las dos opciones de arriba.")
             return
-        await _kapso_invitar_crear(ident, numero, rol_ui, datos)
+        datos["rol_ui"] = rol_ui
+        await _wa_set_conv(numero, "k_inv_telefono", datos)
+        quien = (datos.get("nombre") or "esa persona").strip()
+        await kapso.enviar_texto(
+            numero,
+            f"¿Cuál es el número de WhatsApp de {quien}?\n\n"
+            "Mandalo con código de país. Ejemplos:\n"
+            "  • `+54 9 2944 56 5308`\n"
+            "  • `02944565308`\n\n"
+            "Si preferís generar el link sin vincular el número, escribí `saltar`.",
+        )
+        return
+
+    if estado == "k_inv_telefono":
+        t = (texto or "").strip().lower()
+        if t in ("saltar", "skip", "sin numero", "sin número", "no"):
+            await _kapso_invitar_crear(ident, numero, datos.get("rol_ui") or "operario",
+                                       datos, telefono=None)
+            return
+        if t in ("cancelar", "cancel", "salir"):
+            await _wa_clear_conv(numero)
+            await kapso.enviar_texto(numero, "Cancelado. No generé la invitación.")
+            return
+        norm = kapso.normalizar_numero(texto or "")
+        if not norm or len(re.sub(r"\D", "", norm)) < 8:
+            await kapso.enviar_texto(
+                numero,
+                "No reconocí ese número. Mandalo con código de país, por ejemplo "
+                "`+54 9 2944 56 5308`. O escribí `saltar` si querés el link sin vincular el número.",
+            )
+            return
+        await _kapso_invitar_crear(ident, numero, datos.get("rol_ui") or "operario",
+                                   datos, telefono=norm)
         return
 
     # ── Insumo (stock) ─────────────────────────
@@ -7938,6 +7987,48 @@ async def _kapso_procesar(m) -> None:
     ident = await _wa_identificar(numero)
     asyncio.create_task(_wa_log_mensaje(ident, numero, m))
     if not ident:
+        # Caso especial: hay una invitación pendiente asignada a este número.
+        # El admin ya cargó el teléfono del operario desde el bot; cuando ese
+        # operario escribe por primera vez le mandamos el link de invitación
+        # directamente — sin que el admin tenga que forwardearselo a mano.
+        try:
+            numero_norm = kapso.normalizar_numero(numero)
+            invs = await _sb_get("invitaciones", {
+                "telefono_asignado": f"eq.{numero_norm}",
+                "usado": "is.false",
+                "select": "token,owner_id,rol,expira_en",
+                "order": "creado_en.desc",
+                "limit": "1",
+            }) if numero_norm else []
+            # Filtra expiradas (si la columna tiene valor, comparamos con ahora).
+            ahora = datetime.now(AR_TZ)
+            invs_vivas = []
+            for i in (invs or []):
+                exp = i.get("expira_en")
+                try:
+                    if not exp or datetime.fromisoformat(exp.replace("Z","+00:00")) > ahora:
+                        invs_vivas.append(i)
+                except Exception:
+                    invs_vivas.append(i)
+            if invs_vivas:
+                inv = invs_vivas[0]
+                owners = await _sb_get("perfiles", {
+                    "id": f"eq.{inv['owner_id']}",
+                    "select": "nombre", "limit": "1",
+                }) or []
+                nombre_owner = (owners[0].get("nombre") if owners else "") or "Alguien de tu equipo"
+                link = f"{APP_URL}/?inv={inv['token']}"
+                await kapso.enviar_texto(
+                    numero,
+                    f"¡Hola! Soy el asistente de *Rinde Agro* 🌾\n\n"
+                    f"*{nombre_owner}* te invitó a sumarte a su equipo.\n\n"
+                    f"Abrí este link para crear tu cuenta:\n{link}\n\n"
+                    "Cuando lo hagas, voy a reconocer tu número automáticamente y "
+                    "podés empezar a cargar tareas, gastos y lluvias desde acá.",
+                )
+                return
+        except Exception as e:
+            print(f"[KAPSO←] chequeo invitaciones falló: {e}")
         # El mensaje viejo daba por hecho que ya tenían cuenta. En producción
         # escribe también gente que todavía no se registró, así que cubrimos
         # los tres casos posibles en vez de mandarlos a un menú que no ven.
