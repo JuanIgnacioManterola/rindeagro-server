@@ -2466,7 +2466,10 @@ async def _kapso_guardar_pago_credito(ident: dict, numero: str, datos: dict) -> 
         fecha_primera = datetime.now(AR_TZ).date()
 
     inc_meses = next((m for k, _, m in FRECUENCIAS_CREDITO if k == frecuencia), 1)
-    credito_id = secrets.token_hex(8)
+    # credito_id es una columna UUID — usar uuid4 (no token_hex que da 16 chars
+    # hex sueltos que PostgreSQL no acepta como uuid y tira 22P02).
+    import uuid
+    credito_id = str(uuid.uuid4())
 
     alerta_dias = int(p.get("alerta_dias_antes") or 0) or None
     for i in range(cantidad):
