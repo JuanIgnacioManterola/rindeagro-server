@@ -364,7 +364,7 @@ async def _sb_storage_subir(bucket: str, path: str, contenido: bytes, content_ty
 async def _wa_contexto(user_id, owner_id, nombre, rol, permisos) -> dict:
     campos = await _sb_get("campos", {
         "usuario_id": f"eq.{owner_id}",
-        "select": "id,nombre,hectareas,cultivo",
+        "select": "id,nombre,hectareas,cultivo,rendimiento,precio_venta,ingresos_cultivos,hectareas_cultivo",
         "order": "nombre.asc",
     })
     return {
