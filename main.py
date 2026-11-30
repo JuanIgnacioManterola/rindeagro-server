@@ -6612,32 +6612,183 @@ async def _wa_consultar(ident: dict, numero: str, intencion: dict) -> None:
         await kapso.enviar_texto(numero, "\n".join(lineas))
         return
 
-    # --- Rentabilidad por campo (texto) — calculamos P&L con lo que hay en DB
-    async def _calc_renta_campo(campo: dict) -> dict:
-        year_desde = datetime.now(AR_TZ).date().replace(month=1, day=1).isoformat()
+    # --- Rentabilidad por campo (texto). Replica EXACTAMENTE lo que hace la
+    # app: ingresos de ingresos_cultivos.ventas con fallback a rendimiento ×
+    # precio_venta × ha; gastos directos del campo + fletes + estructura
+    # prorrateada (gastos_estructura + activos_amortizables) respetando
+    # distribuir_config; rango = campaña actual Jul-Jun, no año calendario.
+    def _campana_actual_py() -> tuple:
+        hoy = datetime.now(AR_TZ).date()
+        y = hoy.year if hoy.month >= 7 else hoy.year - 1
+        return date(y, 7, 1), date(y + 1, 6, 30)
+
+    def _ingresos_campo(campo_full: dict) -> tuple:
+        """Devuelve (total_usd, tn_total) con el mismo fallback que la app."""
+        ha = float(campo_full.get("hectareas") or 0)
+        total = 0.0
+        tn_total = 0.0
+        try:
+            data = json.loads(campo_full.get("ingresos_cultivos") or "{}")
+        except Exception:
+            data = {}
+        for cu, info in (data or {}).items():
+            info = info or {}
+            ventas = info.get("ventas") or []
+            if ventas:
+                for v in ventas:
+                    tn = float(v.get("tn") or 0)
+                    pr = float(v.get("precio") or 0)
+                    tn_total += tn
+                    total += tn * pr
+            elif info.get("rendimiento") and info.get("precio_venta"):
+                ha_cu = float(info.get("hectareas") or ha)
+                total += float(info["rendimiento"]) * float(info["precio_venta"]) * ha_cu
+        # Fallback global: si no hay nada por cultivo pero el campo tiene
+        # rendimiento y precio_venta en sus columnas top-level.
+        if total == 0 and campo_full.get("rendimiento") and campo_full.get("precio_venta"):
+            total = float(campo_full["rendimiento"]) * float(campo_full["precio_venta"]) * ha
+        return total, tn_total
+
+    def _parse_fecha(s: str):
+        try: return date.fromisoformat((s or "")[:10])
+        except Exception: return None
+
+    def _estruct_scope_ha(item: dict, campo_id: str, campos_all: list) -> tuple:
+        """Devuelve (ha_scope, aplica) respetando item.distribuir_config."""
+        all_ha = sum(float(c.get("hectareas") or 0) for c in campos_all)
+        raw = item.get("distribuir_config")
+        if not raw:
+            return all_ha, True
+        try:
+            cfg = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            cfg = None
+        if not cfg or not isinstance(cfg.get("campos"), list) or not cfg["campos"]:
+            return all_ha, True
+        if campo_id not in cfg["campos"]:
+            return 0.0, False
+        scope = sum(float(c.get("hectareas") or 0) for c in campos_all if c.get("id") in cfg["campos"])
+        return scope, True
+
+    def _estructura_por_campo(campo_id: str, campo_ha: float, campos_all: list,
+                              gastos_estr: list, activos: list,
+                              rango_start: date, rango_end: date) -> float:
+        if campo_ha <= 0:
+            return 0.0
+        total = 0.0
+        # Activos amortizables: cuota anual completa si vigente en el rango.
+        for a in activos:
+            fCompra = _parse_fecha(a.get("fecha_compra"))
+            if not fCompra:
+                continue
+            vida = int(a.get("vida_util_anos") or 0)
+            if vida <= 0:
+                continue
+            try: fFin = fCompra.replace(year=fCompra.year + vida)
+            except ValueError: fFin = fCompra
+            if fFin < rango_start or fCompra > rango_end:
+                continue
+            cuota = float(a.get("valor_compra_usd") or 0) / vida
+            scope_ha, aplica = _estruct_scope_ha(a, campo_id, campos_all)
+            if not aplica or scope_ha <= 0:
+                continue
+            total += cuota * (campo_ha / scope_ha)
+        # Gastos de estructura: único en el rango = importe; mensual = x12;
+        # anual = importe. Vigente determinado por fecha_inicio y fecha_fin.
+        for g in gastos_estr:
+            fIni = _parse_fecha(g.get("fecha_inicio"))
+            if not fIni:
+                continue
+            fFin = _parse_fecha(g.get("fecha_fin"))
+            imp = float(g.get("importe_usd") or 0)
+            frec = (g.get("frecuencia") or "mensual").lower()
+            costo = 0.0
+            if frec == "unico":
+                if rango_start <= fIni <= rango_end:
+                    costo = imp
+            else:
+                if (fFin and fFin < rango_start) or fIni > rango_end:
+                    pass
+                elif frec == "anual":
+                    costo = imp
+                else:  # mensual
+                    costo = imp * 12
+            if costo <= 0:
+                continue
+            scope_ha, aplica = _estruct_scope_ha(g, campo_id, campos_all)
+            if not aplica or scope_ha <= 0:
+                continue
+            total += costo * (campo_ha / scope_ha)
+        return total
+
+    async def _calc_renta_campo(campo: dict, cache: dict = None) -> dict:
+        start, end = _campana_actual_py()
+        cache = cache or {}
+        # Fetch del campo completo (ingresos_cultivos, rendimiento, etc.)
+        campo_full = cache.get("campos_full", {}).get(campo["id"])
+        if not campo_full:
+            full_rows = await _sb_get("campos", {
+                "id": f"eq.{campo['id']}",
+                "select": "id,nombre,hectareas,cultivo,rendimiento,precio_venta,ingresos_cultivos",
+                "limit": "1"}) or []
+            campo_full = full_rows[0] if full_rows else campo
+        # Gastos directos del campo en el rango.
         gastos = await _sb_get("gastos", {
             "usuario_id": f"eq.{owner_id}",
             "campo_id": f"eq.{campo['id']}",
-            "fecha": f"gte.{year_desde}",
-            "select": "total_de_usd",
+            "fecha": f"gte.{start.isoformat()}",
+            "select": "total_de_usd,fecha",
             "limit": "1000"}) or []
-        total_gasto = sum(float(g.get("total_de_usd") or 0) for g in gastos)
-        total_venta = 0.0
-        tn_total = 0.0
+        total_gasto = sum(
+            float(g.get("total_de_usd") or 0)
+            for g in gastos
+            if _parse_fecha(g.get("fecha")) and _parse_fecha(g.get("fecha")) <= end
+        )
+        # Fletes del campo en el rango.
+        total_fletes = 0.0
         try:
-            data = json.loads(campo.get("ingresos_cultivos") or "{}")
+            fletes = await _sb_get("fletes", {
+                "owner_id": f"eq.{owner_id}",
+                "campo_id": f"eq.{campo['id']}",
+                "fecha": f"gte.{start.isoformat()}",
+                "select": "costo_total_usd,fecha",
+                "limit": "1000"}) or []
+            total_fletes = sum(
+                float(f.get("costo_total_usd") or 0)
+                for f in fletes
+                if _parse_fecha(f.get("fecha")) and _parse_fecha(f.get("fecha")) <= end
+            )
         except Exception:
-            data = {}
-        for info in (data or {}).values():
-            for v in (info.get("ventas") or []):
-                tn = float(v.get("tn") or 0)
-                pr = float(v.get("precio") or 0)
-                tn_total += tn
-                total_venta += tn * pr
-        ha = float(campo.get("hectareas") or 0)
-        margen = total_venta - total_gasto
-        return {"gasto": total_gasto, "venta": total_venta, "margen": margen,
-                "ha": ha, "tn": tn_total}
+            pass
+        # Estructura prorrateada (necesita todos los campos + gastos_estr + activos).
+        campos_all = cache.get("campos_all")
+        if campos_all is None:
+            campos_all = await _sb_get("campos", {
+                "usuario_id": f"eq.{owner_id}",
+                "select": "id,hectareas", "limit": "500"}) or []
+            cache["campos_all"] = campos_all
+        gastos_estr = cache.get("gastos_estr")
+        if gastos_estr is None:
+            gastos_estr = await _sb_get("gastos_estructura", {
+                "owner_id": f"eq.{owner_id}",
+                "select": "importe_usd,frecuencia,fecha_inicio,fecha_fin,distribuir_config",
+                "limit": "1000"}) or []
+            cache["gastos_estr"] = gastos_estr
+        activos = cache.get("activos")
+        if activos is None:
+            activos = await _sb_get("activos_amortizables", {
+                "owner_id": f"eq.{owner_id}",
+                "select": "valor_compra_usd,vida_util_anos,fecha_compra,distribuir_config",
+                "limit": "1000"}) or []
+            cache["activos"] = activos
+        ha = float(campo_full.get("hectareas") or 0)
+        estructura = _estructura_por_campo(campo["id"], ha, campos_all,
+                                            gastos_estr, activos, start, end)
+        total_venta, tn_total = _ingresos_campo(campo_full)
+        gasto_dir = total_gasto + total_fletes
+        margen = total_venta - gasto_dir - estructura
+        return {"gasto": gasto_dir, "estructura": estructura, "venta": total_venta,
+                "margen": margen, "ha": ha, "tn": tn_total}
 
     if tipo == "rentabilidad_campo":
         campo = _wa_resolver_campo_consulta(ident, intencion)
@@ -6645,10 +6796,14 @@ async def _wa_consultar(ident: dict, numero: str, intencion: dict) -> None:
             await kapso.enviar_texto(numero, "¿De qué campo?")
             return
         r = await _calc_renta_campo(campo)
-        lineas = [f"📈 *Rentabilidad de {campo['nombre']}* (año en curso)",
-                  f"💰 Ingresos: USD {_miles(round(r['venta'], 2))}",
-                  f"💵 Gastos:   USD {_miles(round(r['gasto'], 2))}",
-                  f"📊 Margen:   *USD {_miles(round(r['margen'], 2))}*"]
+        _s, _e = _campana_actual_py()
+        lbl = f"{_s.year}/{str(_s.year+1)[-2:]}"
+        lineas = [f"📈 *Rentabilidad de {campo['nombre']}* (campaña {lbl})",
+                  f"💰 Ingresos:   USD {_miles(round(r['venta'], 2))}",
+                  f"💵 Costo op.:  USD {_miles(round(r['gasto'], 2))}"]
+        if r["estructura"] > 0:
+            lineas.append(f"🏢 Estructura: USD {_miles(round(r['estructura'], 2))}")
+        lineas.append(f"📊 Margen:     *USD {_miles(round(r['margen'], 2))}*")
         if r["ha"] > 0:
             lineas.append(f"📐 USD {_num(round(r['margen']/r['ha'], 2))}/ha ({_num(r['ha'])} ha)")
         if r["tn"] > 0:
@@ -6661,23 +6816,31 @@ async def _wa_consultar(ident: dict, numero: str, intencion: dict) -> None:
         if not campos:
             await kapso.enviar_texto(numero, "No tenés campos cargados.")
             return
+        # Cache compartido entre todos los cálculos para no refetchear
+        # gastos_estructura/activos/campos por cada campo.
+        cache = {}
         resultados = []
         for c in campos:
-            r = await _calc_renta_campo(c)
+            r = await _calc_renta_campo(c, cache)
             resultados.append({**r, "nombre": c["nombre"]})
         total_gasto = sum(r["gasto"] for r in resultados)
+        total_estr = sum(r["estructura"] for r in resultados)
         total_venta = sum(r["venta"] for r in resultados)
-        margen_total = total_venta - total_gasto
+        margen_total = total_venta - total_gasto - total_estr
+        _s, _e = _campana_actual_py()
+        lbl = f"{_s.year}/{str(_s.year+1)[-2:]}"
         if tipo == "rentabilidad_total":
-            lineas = [f"📈 *Rentabilidad total* (año en curso, {len(resultados)} campos)",
-                      f"💰 Ingresos: USD {_miles(round(total_venta, 2))}",
-                      f"💵 Gastos:   USD {_miles(round(total_gasto, 2))}",
-                      f"📊 Margen:   *USD {_miles(round(margen_total, 2))}*"]
+            lineas = [f"📈 *Rentabilidad total* (campaña {lbl}, {len(resultados)} campos)",
+                      f"💰 Ingresos:   USD {_miles(round(total_venta, 2))}",
+                      f"💵 Costo op.:  USD {_miles(round(total_gasto, 2))}"]
+            if total_estr > 0:
+                lineas.append(f"🏢 Estructura: USD {_miles(round(total_estr, 2))}")
+            lineas.append(f"📊 Margen:     *USD {_miles(round(margen_total, 2))}*")
             await kapso.enviar_texto(numero, "\n".join(lineas))
             return
         # ranking_campos
         resultados.sort(key=lambda r: (r["margen"] / r["ha"]) if r["ha"] > 0 else r["margen"], reverse=True)
-        lineas = [f"🏆 *Ranking de campos por USD/ha* (margen anual):"]
+        lineas = [f"🏆 *Ranking de campos por USD/ha* (campaña {lbl}):"]
         for r in resultados[:10]:
             if r["ha"] > 0:
                 lineas.append(f"• {r['nombre']}: *USD {_num(round(r['margen']/r['ha'], 2))}/ha* "
