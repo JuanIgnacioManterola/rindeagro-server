@@ -8,6 +8,7 @@ import sys
 import json
 import re
 import time
+import urllib.parse
 
 # Forzar flush en todos los print() así los logs llegan a Railway de inmediato,
 # en vez de quedarse en el buffer de stdout (que Railway muestra con mucho delay).
@@ -296,6 +297,12 @@ PEDIR_EVIDENCIA_TAREA      = False  # False = foto/comentario opcional al comple
 BOT_MANDA_INVITACION       = False  # False = el link se lo damos al dueño para que lo reenvíe
 
 APP_URL = os.environ.get("APP_URL", "https://rindeagro.app")
+
+# Número E.164 (sin +) del bot de WhatsApp. Se usa para armar links wa.me/<n>
+# que el admin puede compartir con un operario invitado — el operario toca el
+# link, se le abre el chat con el bot y nuestro flujo de invitación pendiente
+# le contesta con el link de registro. Override por env si cambia el número.
+KAPSO_BOT_WA_NUMBER = os.environ.get("KAPSO_BOT_WA_NUMBER", "12084737478")
 
 # Anti-duplicados: Kapso reintenta si no contestamos 200 en 10 segundos, y
 # puede repetir un evento. Guardamos los ids ya procesados en memoria.
@@ -1876,12 +1883,20 @@ async def _kapso_invitar_crear(ident: dict, numero: str, rol_ui: str,
         # mensaje entrante (evita el escaneo por mensaje y no espera al TTL).
         try: _wa_dir_invalidar()
         except Exception: pass
+        # Link wa.me: al tocarlo se abre WhatsApp con el chat del bot y un
+        # mensaje pre-llenado. Cuando el operario aprieta enviar, el flujo de
+        # invitación pendiente lo reconoce por su número y le responde con el
+        # link de registro de la app. Flujo "zero-click" para el operario.
+        nombre_dueno = (ident.get("nombre") or "").strip().split(" ")[0]
+        saludo = f"Hola! Me sumo al equipo de {nombre_dueno}" if nombre_dueno else "Hola! Me sumaron al equipo"
+        wa_link = f"https://wa.me/{KAPSO_BOT_WA_NUMBER}?text=" + urllib.parse.quote(saludo)
         await kapso.enviar_texto(
             numero,
-            f"Listo. Mandale este link a {quien} ({telefono}) 👇\n\n{link}\n\n"
+            f"Listo. Mandale a {quien} ({telefono}) este link 👇\n\n{wa_link}\n\n"
+            "Al tocarlo se le abre WhatsApp con el chat conmigo. Aprieta enviar y "
+            "yo le mando el link para crear su cuenta.\n\n"
             f"*{rol_ui.capitalize()}:* {descripcion}\n\n"
-            f"Cuando lo abra queda en tu equipo. Y si escribe al bot desde "
-            f"{telefono}, ya lo voy a reconocer. Vence en 7 días.",
+            f"Vence en 7 días. (Si preferís, también podés mandarle el link directo a la app: {link})",
         )
     else:
         await kapso.enviar_texto(
