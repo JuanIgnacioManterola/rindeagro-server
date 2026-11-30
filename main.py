@@ -7551,11 +7551,10 @@ async def _kapso_aplicar_intencion(ident: dict, numero: str, intencion: dict,
             "frecuencia": frec,
             "fecha_inicio": intencion.get("fecha_venc") or datetime.now(AR_TZ).date().isoformat(),
         }}
-        # Los gastos de estructura (sueldos, honorarios, seguros, oficina,
-        # combustible) son costos de la EMPRESA, no de un campo específico.
-        # Se guardan directo y el frontend los prorratea por hectáreas en la
-        # fila "Estructura" del P&L de cada campo.
-        await _kapso_guardar_gasto_estructura(ident, numero, datos)
+        # Pregunta a qué campos aplica. Si hay 1 solo, guarda derecho;
+        # si no, 3 botones (un campo / varios / todos por ha).
+        if not await _kapso_pedir_distribucion_estructura(ident, numero, datos):
+            await _kapso_guardar_gasto_estructura(ident, numero, datos)
         return True
 
     # ── Análisis de suelo ────────────────────────────
