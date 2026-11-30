@@ -8922,6 +8922,118 @@ async def kapso_webhook(request: Request):
     return {"ok": True, "recibidos": len(mensajes)}
 
 
+_SIMULAR_LOCK = asyncio.Lock()
+
+@app.post("/dev/simular_bot")
+async def dev_simular_bot(request: Request):
+    """
+    Corre _kapso_procesar contra un mensaje hipotético SIN tocar WhatsApp.
+    Captura todo lo que el bot habría respondido (texto, botones, listas)
+    y, si `dry_run=true`, intercepta las mutaciones a Supabase (gastos,
+    lluvias, etc.) para solo loggearlas en vez de ejecutarlas. El estado
+    conversacional del bot (tabla wa_conversaciones) SÍ persiste, para que
+    flujos multi-step funcionen entre llamadas sucesivas.
+    Protegido con X-Dev-Secret contra DEV_SECRET del env.
+
+    IMPORTANTE: Monkey-patcha los módulos globales (kapso y _sb_*) para
+    interceptar. Serializado con _SIMULAR_LOCK para que no colisione con
+    mensajes reales entrantes mientras corre.
+    """
+    secret = os.environ.get("DEV_SECRET", "")
+    if not secret or request.headers.get("x-dev-secret", "") != secret:
+        raise HTTPException(status_code=401, detail="forbidden")
+    body = await request.json()
+    texto = (body.get("texto") or "").strip()
+    numero = body.get("numero") or ""
+    accion = body.get("accion") or ""
+    dry_run = body.get("dry_run", True)
+    if not (texto or accion) or not numero:
+        raise HTTPException(status_code=400, detail="faltan (texto|accion) o numero")
+
+    await _SIMULAR_LOCK.acquire()
+
+    # Captura de respuestas del bot.
+    respuestas: list[dict] = []
+    acciones_db: list[dict] = []
+
+    # Mutaciones permitidas aún en dry_run: las de estado conversacional.
+    PERMITIDO_DRY = {"wa_conversaciones", "mensajes_wa"}
+
+    import kapso as kapso_mod
+    orig_enviar_texto = kapso_mod.enviar_texto
+    orig_enviar_botones = kapso_mod.enviar_botones
+    orig_enviar_lista = getattr(kapso_mod, "enviar_lista", None)
+    orig_enviar_imagen = getattr(kapso_mod, "enviar_imagen", None)
+    orig_marcar_leido = kapso_mod.marcar_leido
+
+    async def mock_texto(n, t):
+        respuestas.append({"tipo": "texto", "texto": t})
+    async def mock_botones(n, t, botones):
+        respuestas.append({"tipo": "botones", "texto": t, "botones": botones})
+    async def mock_lista(n, t, b, filas, header=""):
+        respuestas.append({"tipo": "lista", "texto": t, "boton": b, "filas": filas})
+    async def mock_imagen(n, u, caption=""):
+        respuestas.append({"tipo": "imagen", "url": u, "caption": caption})
+    async def mock_marcar_leido(mid, escribiendo=False):
+        return True
+
+    # Patches de _sb_* para dry-run selectivo.
+    global _sb_post, _sb_patch, _sb_delete, _sb_upsert
+    orig_sb_post, orig_sb_patch, orig_sb_delete, orig_sb_upsert = (
+        _sb_post, _sb_patch, _sb_delete, _sb_upsert)
+
+    async def mock_sb_post(table, payload):
+        acciones_db.append({"op": "post", "table": table, "payload": payload})
+        if not dry_run or table in PERMITIDO_DRY:
+            return await orig_sb_post(table, payload)
+        return {"id": "dry-run-stub"}
+    async def mock_sb_patch(path, payload):
+        acciones_db.append({"op": "patch", "path": path, "payload": payload})
+        if not dry_run or path.split("?")[0] in PERMITIDO_DRY:
+            return await orig_sb_patch(path, payload)
+        return None
+    async def mock_sb_delete(path):
+        acciones_db.append({"op": "delete", "path": path})
+        if not dry_run or path.split("?")[0] in PERMITIDO_DRY:
+            return await orig_sb_delete(path)
+        return True
+    async def mock_sb_upsert(table, payload, on_conflict=""):
+        acciones_db.append({"op": "upsert", "table": table, "payload": payload})
+        if not dry_run or table in PERMITIDO_DRY:
+            return await orig_sb_upsert(table, payload, on_conflict)
+        return []
+
+    kapso_mod.enviar_texto = mock_texto
+    kapso_mod.enviar_botones = mock_botones
+    if orig_enviar_lista: kapso_mod.enviar_lista = mock_lista
+    if orig_enviar_imagen: kapso_mod.enviar_imagen = mock_imagen
+    kapso_mod.marcar_leido = mock_marcar_leido
+    _sb_post, _sb_patch, _sb_delete, _sb_upsert = (
+        mock_sb_post, mock_sb_patch, mock_sb_delete, mock_sb_upsert)
+
+    try:
+        m = kapso_mod.MensajeWA(
+            id=f"dry-{int(time.time()*1000)}",
+            tipo="interactive" if accion else "text",
+            desde=kapso_mod.normalizar_numero(numero),
+            texto=texto, accion=accion,
+        )
+        await _kapso_procesar(m)
+    finally:
+        kapso_mod.enviar_texto = orig_enviar_texto
+        kapso_mod.enviar_botones = orig_enviar_botones
+        if orig_enviar_lista: kapso_mod.enviar_lista = orig_enviar_lista
+        if orig_enviar_imagen: kapso_mod.enviar_imagen = orig_enviar_imagen
+        kapso_mod.marcar_leido = orig_marcar_leido
+        _sb_post, _sb_patch, _sb_delete, _sb_upsert = (
+            orig_sb_post, orig_sb_patch, orig_sb_delete, orig_sb_upsert)
+        _SIMULAR_LOCK.release()
+
+    return {"ok": True, "dry_run": dry_run,
+            "respuestas_bot": respuestas,
+            "acciones_db": acciones_db}
+
+
 @app.post("/dev/intencion")
 async def dev_intencion(request: Request):
     """
