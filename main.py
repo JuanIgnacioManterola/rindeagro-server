@@ -7897,12 +7897,22 @@ async def _kapso_aplicar_intencion(ident: dict, numero: str, intencion: dict,
             "importe": importe,
             "moneda": moneda,
         }}
+        # Cuota de crédito: el handler que guarda espera importe_cuota +
+        # cantidad_cuotas + frecuencia (no un único importe). El LLM manda el
+        # importe POR cuota en monto_ars/usd y el número de cuotas en cantidad.
+        if tipo == "cuota_credito":
+            datos["pago"]["importe_cuota"] = importe
+            datos["pago"]["cantidad_cuotas"] = int(intencion.get("cantidad") or 1)
+            datos["pago"]["frecuencia"] = intencion.get("frecuencia_pago") or "mensual"
         # Fecha: SI viene de Claude, la usamos; si NO, se la pedimos al user.
         # Nunca poner la fecha de hoy silenciosamente (caso real 2026-11-24:
         # cargó un cheque sin fecha y el bot le puso 24/11, el usuario no se
         # dio cuenta y quedó un cheque con cobro HOY cuando era otro día).
         if intencion.get("fecha_venc"):
             datos["pago"]["fecha"] = intencion["fecha_venc"]
+            # Para cuotas de crédito el guardar espera fecha_primera, no fecha.
+            if tipo == "cuota_credito":
+                datos["pago"]["fecha_primera"] = intencion["fecha_venc"]
         if intencion.get("descripcion"):
             datos["pago"]["descripcion"] = intencion["descripcion"]
         # Banco + número del cheque: si vinieron en el mismo mensaje, los
