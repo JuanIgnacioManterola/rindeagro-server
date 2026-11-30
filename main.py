@@ -467,17 +467,43 @@ async def _wa_identificar(numero: str) -> dict | None:
         # Tener perfil propio no significa ser dueño: un empleado invitado también
         # se crea una cuenta al aceptar la invitación. Si es miembro del equipo de
         # alguien, ese es su contexto — igual que hace la app al armar CONTEXTO.
+        # Multi-equipo: un operario (p.ej. un agrónomo) puede estar en varios
+        # equipos. Agarramos TODAS sus membresías y, si hay más de una, usamos
+        # su preferencia guardada (wa_contexto_operario) o le pedimos elegir.
         membresias = await _sb_get("equipo", {
             "miembro_id": f"eq.{p['id']}", "activo": "eq.true",
-            "select": "owner_id,rol,nombre_display,permisos", "limit": "1",
-        })
+            "select": "owner_id,rol,nombre_display,permisos",
+        }) or []
         if membresias:
-            e = membresias[0]
-            return await _wa_contexto(
-                p["id"], e["owner_id"],
-                e.get("nombre_display") or p.get("nombre") or "",
-                e.get("rol") or "colaborador", e.get("permisos") or {},
-            )
+            if len(membresias) == 1:
+                e = membresias[0]
+                return await _wa_contexto(
+                    p["id"], e["owner_id"],
+                    e.get("nombre_display") or p.get("nombre") or "",
+                    e.get("rol") or "colaborador", e.get("permisos") or {},
+                )
+            # Varias membresías: ¿tiene preferencia guardada?
+            pref = await _sb_get("wa_contexto_operario", {
+                "miembro_id": f"eq.{p['id']}",
+                "select": "owner_id_activo", "limit": "1",
+            }) or []
+            if pref:
+                owner_pref = pref[0].get("owner_id_activo")
+                elegida = next((x for x in membresias if x.get("owner_id") == owner_pref), None)
+                if elegida:
+                    return await _wa_contexto(
+                        p["id"], elegida["owner_id"],
+                        elegida.get("nombre_display") or p.get("nombre") or "",
+                        elegida.get("rol") or "colaborador", elegida.get("permisos") or {},
+                    )
+            # Sin preferencia válida: devolvemos un ident "pendiente de elegir"
+            # para que _kapso_procesar le muestre la lista de equipos.
+            return {
+                "necesita_elegir_equipo": True,
+                "miembro_id": p["id"],
+                "nombre": p.get("nombre") or "",
+                "membresias": membresias,
+            }
         return await _wa_contexto(p["id"], p["id"], p.get("nombre") or "", "dueño", None)
 
     e = hit["fila"]
@@ -8152,6 +8178,108 @@ async def _kapso_procesar(m) -> None:
     accion = m.accion or ""
     texto = (m.texto or "").strip()
     n = _norm(texto)
+
+    # Multi-equipo: el operario es miembro de >1 equipos y aún no eligió
+    # con cuál trabajar. Mostramos la lista y pedimos que elija. No
+    # procesamos ningún otro comando hasta que elija (el conv queda en
+    # `k_elegir_equipo` y el siguiente mensaje de texto cae ahí).
+    if ident.get("necesita_elegir_equipo"):
+        # Si el operario está respondiendo al prompt con una elección
+        # (número o nombre), procesamos acá antes de re-mostrar la lista.
+        conv = await _wa_get_conv(numero)
+        if conv and conv.get("estado") == "k_elegir_equipo":
+            lista_ids = (conv.get("datos_parciales") or {}).get("lista_owners") or []
+            elegido = None
+            t = n.strip()
+            if t.isdigit():
+                idx = int(t) - 1
+                if 0 <= idx < len(lista_ids):
+                    elegido = lista_ids[idx]
+            else:
+                # Match por nombre: buscamos en las membresías.
+                for ownr_id in lista_ids:
+                    perf = await _sb_get("perfiles", {
+                        "id": f"eq.{ownr_id}", "select": "nombre", "limit": "1",
+                    }) or []
+                    nom = (perf[0].get("nombre") if perf else "") or ""
+                    if nom and _norm(nom).startswith(t):
+                        elegido = ownr_id
+                        break
+            if elegido:
+                # Upsert con service_role bypasses RLS.
+                await _sb_upsert("wa_contexto_operario", {
+                    "miembro_id": ident["miembro_id"],
+                    "owner_id_activo": elegido,
+                }, on_conflict="miembro_id")
+                await _wa_clear_conv(numero)
+                try: _wa_dir_invalidar()
+                except Exception: pass
+                perf = await _sb_get("perfiles", {
+                    "id": f"eq.{elegido}", "select": "nombre", "limit": "1",
+                }) or []
+                nom_dueno = (perf[0].get("nombre") if perf else "") or "ese equipo"
+                await kapso.enviar_texto(
+                    numero,
+                    f"✅ Listo. Vas a trabajar con el equipo de *{nom_dueno}*.\n\n"
+                    "Cuando quieras cambiar, escribí `cambiar equipo`.\n\n"
+                    "Decime qué necesitás (cargar un gasto, una tarea, una lluvia…).",
+                )
+                return
+        # Primera vez (o no entendió la elección): armamos y pedimos lista.
+        lista = []
+        lista_ids = []
+        for i, mem in enumerate(ident.get("membresias") or [], start=1):
+            owr = mem.get("owner_id")
+            perf = await _sb_get("perfiles", {
+                "id": f"eq.{owr}", "select": "nombre", "limit": "1",
+            }) or []
+            nom = (perf[0].get("nombre") if perf else "") or "Sin nombre"
+            rol = mem.get("rol") or "colaborador"
+            lista.append(f"*{i}.* {nom} _({rol})_")
+            lista_ids.append(owr)
+        await _wa_set_conv(numero, "k_elegir_equipo", {"lista_owners": lista_ids})
+        await kapso.enviar_texto(
+            numero,
+            "👋 Veo que sos parte de varios equipos. ¿Con cuál querés trabajar?\n\n"
+            + "\n".join(lista)
+            + "\n\nMandame el número (ej. `1`) o el nombre.",
+        )
+        return
+
+    # Comando directo para cambiar de equipo (solo si es multi-equipo).
+    if n in ("cambiar equipo", "cambiar de equipo", "elegir equipo"):
+        # Lee las membresías de nuevo (pudo haberse sumado a otro equipo).
+        mems = await _sb_get("equipo", {
+            "miembro_id": f"eq.{ident['user_id']}", "activo": "eq.true",
+            "select": "owner_id,rol", "limit": "20",
+        }) or []
+        if len(mems) <= 1:
+            await kapso.enviar_texto(
+                numero, "Solo sos parte de un equipo, no hay nada para cambiar.")
+            return
+        # Forzamos re-elección borrando la preferencia actual.
+        try: await _sb_delete(f"wa_contexto_operario?miembro_id=eq.{ident['user_id']}")
+        except Exception: pass
+        try: _wa_dir_invalidar()
+        except Exception: pass
+        lista = []
+        lista_ids = []
+        for i, mem in enumerate(mems, start=1):
+            owr = mem.get("owner_id")
+            perf = await _sb_get("perfiles", {
+                "id": f"eq.{owr}", "select": "nombre", "limit": "1",
+            }) or []
+            nom = (perf[0].get("nombre") if perf else "") or "Sin nombre"
+            lista.append(f"*{i}.* {nom} _({mem.get('rol') or 'colaborador'})_")
+            lista_ids.append(owr)
+        await _wa_set_conv(numero, "k_elegir_equipo", {"lista_owners": lista_ids})
+        await kapso.enviar_texto(
+            numero,
+            "🔄 ¿Con qué equipo querés trabajar ahora?\n\n"
+            + "\n".join(lista)
+            + "\n\nMandame el número o el nombre.",
+        )
+        return
 
     # STOP / ACTIVAR
     if n in STOP_WORDS:
