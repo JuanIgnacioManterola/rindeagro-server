@@ -4514,8 +4514,12 @@ _RE_PLATA_EXPLICITA = re.compile(r"\b(usd|u\$s|d[oó]lar(es)?|verdes|pesos|lucas
 _RE_PESOS = re.compile(r"\bpesos\b|\bar\$|\$ar\b|\bars\b|\blucas\b")
 
 _RE_VER_TAREAS = re.compile(
-    r"(qu[eé] (tengo|hay|me toca|tenemos)|mis tareas|tareas pendientes|"
-    r"pendientes|qu[eé] hacer|para hacer hoy|tarea)")
+    # Solo matcheamos frases claramente ligadas a tareas. Antes "qué tengo"
+    # suelto robaba otras consultas (ej. "qué tengo vendido forward" →
+    # tareas). Ahora exigimos que diga "tareas" o "pendiente(s)" cerca.
+    r"(mis tareas|tareas pendientes|tareas por hacer|qu[eé] tareas|"
+    r"qu[eé] tengo (que hacer|pendiente)|qu[eé] (hay|me toca) (hacer|hoy|ma[ñn]ana)|"
+    r"para hacer hoy|pendientes de hoy|mis pendientes)")
 
 
 def _parsear_plata(texto: str) -> float | None:
