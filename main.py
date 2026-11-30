@@ -8954,10 +8954,20 @@ async def dev_simular_bot(request: Request):
     numero = body.get("numero") or ""
     accion = body.get("accion") or ""
     dry_run = body.get("dry_run", True)
+    reset_conv = body.get("reset_conv", True)
     if not (texto or accion) or not numero:
         raise HTTPException(status_code=400, detail="faltan (texto|accion) o numero")
 
     await _SIMULAR_LOCK.acquire()
+    # Reset del estado conversacional antes del test — para aislar casos de
+    # prueba independientes. Default true; pasar reset_conv=false para
+    # encadenar steps de un mismo flujo.
+    if reset_conv:
+        try:
+            numero_norm = kapso.normalizar_numero(numero)
+            await _sb_delete(f"wa_conversaciones?numero_whatsapp=eq.{numero_norm}")
+        except Exception:
+            pass
 
     # Captura de respuestas del bot.
     respuestas: list[dict] = []
