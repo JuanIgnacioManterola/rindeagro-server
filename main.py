@@ -4614,6 +4614,32 @@ def _parsear_fecha_natural(texto: str) -> str | None:
         except Exception:
             pass
 
+    # Mes sin día: "en enero", "desde febrero", "a partir de marzo" → día 1.
+    m = re.search(r"(?:en|desde|a partir de|para|del)\s+(" + "|".join(meses.keys()) + r")", n)
+    if m:
+        mo = meses[m.group(1)]
+        try:
+            fecha = datetime(hoy.year, mo, 1).date()
+            if fecha < hoy:
+                fecha = datetime(hoy.year + 1, mo, 1).date()
+            return fecha.isoformat()
+        except Exception:
+            pass
+
+    # Días de la semana: "el viernes", "antes del lunes", "para martes".
+    dias = {"lunes": 0, "martes": 1, "miercoles": 2, "miércoles": 2, "jueves": 3,
+            "viernes": 4, "sabado": 5, "sábado": 5, "domingo": 6}
+    m = re.search(r"\b(?:el|antes del|para el|hasta el|este|próximo|proximo)?\s*(" +
+                  "|".join(dias.keys()) + r")\b", n)
+    if m:
+        target = dias[m.group(1)]
+        actual = hoy.weekday()
+        delta = (target - actual) % 7
+        if delta == 0:
+            # Si menciona "viernes" hoy, se refiere al próximo
+            delta = 7
+        return (hoy + timedelta(days=delta)).isoformat()
+
     return None
 
 
@@ -4912,6 +4938,17 @@ def _normalizar_intencion(intencion: dict) -> dict:
             intencion[k] = None
     if intencion.get("por_hectarea") in (False, None):
         intencion["por_hectarea"] = False  # default coherente
+    # Fallback: si el LLM dejó fecha_venc vacío pero el texto trae una fecha
+    # parseable ("antes del viernes", "desde enero", "15/12"), intentamos
+    # inferirla con nuestro parser natural. Así "sueldo desde enero" queda con
+    # fecha_inicio=1 enero en vez de hoy; "tarea antes del viernes" hereda el
+    # próximo viernes como vencimiento.
+    if not intencion.get("fecha_venc"):
+        tx = intencion.get("_texto_crudo") or ""
+        if tx:
+            fparse = _parsear_fecha_natural(tx)
+            if fparse:
+                intencion["fecha_venc"] = fparse
     items = intencion.get("items") or []
     for it in items:
         if not isinstance(it, dict):
@@ -8120,15 +8157,38 @@ async def _kapso_aplicar_intencion(ident: dict, numero: str, intencion: dict,
         cultivo = cultivo_label.lower()  # gastos.cultivo se guarda en minúsculas por convención.
         variedad = (intencion.get("variedad") or "").strip()
         desc = f"Siembra de {cultivo_label}" + (f" · variedad {variedad}" if variedad else "")
+        # Calcular total: si viene monto_usd directo, usar. Si no, multiplicar
+        # cantidad × precio_unit_usd (× ha si por_hectarea). Antes se grababa
+        # USD 0 cuando el user daba "60 kg/ha a 1.2 USD/kg" porque el LLM
+        # devuelve cantidad+precio_unit+por_hectarea sin monto_usd total.
+        monto_usd = intencion.get("monto_usd")
+        total_usd = 0.0
+        cantidad_r = intencion.get("cantidad")
+        precio_usd = intencion.get("precio_unit_usd")
+        if monto_usd is not None:
+            total_usd = float(monto_usd)
+        elif cantidad_r and precio_usd:
+            base = float(cantidad_r) * float(precio_usd)
+            if intencion.get("por_hectarea"):
+                ha = float(campo.get("hectareas") or 0)
+                if ha > 0:
+                    base = base * ha
+            total_usd = round(base, 2)
         payload = {
             "campo_id": campo["id"],
             "usuario_id": ident["owner_id"],
             "rubro": "semillas",
             "fecha": fecha,
-            "total_de_usd": float(intencion.get("monto_usd") or 0),
+            "total_de_usd": total_usd,
             "descripcion": desc,
             "cultivo": cultivo,
         }
+        if cantidad_r:
+            payload["cantidad"] = float(cantidad_r)
+        if intencion.get("unidad"):
+            payload["unidad"] = intencion["unidad"]
+        if precio_usd:
+            payload["precio_unitario"] = float(precio_usd)
         await _sb_post("gastos", payload)
         # Siempre dejamos la siembra reflejada en campanas (fecha_siembra +
         # cultivo + variedad, con el casing del campo). Si no hay fila del
