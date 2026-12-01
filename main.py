@@ -7413,6 +7413,17 @@ async def _kapso_aplicar_intencion(ident: dict, numero: str, intencion: dict,
     # Lo guardamos en la intención para que helpers (p. ej. fuzzy match del
     # campo) puedan consultarlo sin cambiarles la firma.
     intencion["_texto_crudo"] = texto_crudo
+    # Fallback de fecha: si Claude no extrajo fecha_venc pero el texto trae
+    # una fecha parseable por nuestro parser natural ("antes del viernes",
+    # "desde enero", "15/12"), la inferimos ahora. Igual que el normalizador
+    # intenta, pero acá sí tenemos el texto crudo que allá no llega.
+    if not intencion.get("fecha_venc") and texto_crudo:
+        try:
+            fparse = _parsear_fecha_natural(texto_crudo)
+            if fparse:
+                intencion["fecha_venc"] = fparse
+        except Exception:
+            pass
     accion = intencion.get("accion") or "nada"
     if accion == "nada":
         return False
