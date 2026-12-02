@@ -5105,10 +5105,15 @@ la venta que cargué", "cancelar la última lluvia", "borrar ese cheque", "borr�
 crédito), "tarea", "flete" o "analisis_suelo". Si dice "el último" sin decir de qué tipo, poné \
 tipo_eliminar="ultimo" (el servidor busca el más reciente de cualquier tipo). El servidor sólo \
 borra lo cargado en los últimos 30 minutos (60 para tareas) y siempre pide confirmación.
-- modificar_ultimo: quiere corregir algo del último registro. OJO: si el user dice "la última X \
-era Y mm no Z", "el último cheque era A no B", "la lluvia era en Fraga no en Erlicher", eso es \
-MODIFICACION — el patrón "era NUEVO no VIEJO" significa que el user quiere corregir el valor \
-viejo por el nuevo, NO una nueva carga. También "cambiar el último gasto a 180 dólares", "el \
+- modificar_ultimo: quiere corregir algo del último registro. **REGLA CRÍTICA**: si el user dice \
+"la última X era Y no Z" / "el último X era Y no Z" / "no era Y era Z" → ES MODIFICACIÓN, \
+NUNCA una nueva carga. Ejemplos literales:\
+  * "La última lluvia era de 30 mm no 25" → accion=modificar_ultimo, tipo_eliminar=lluvia, \
+    campo_a_cambiar=mm, valor_nuevo=30 (NO accion=lluvia con mm=30).\
+  * "El último cheque era de 900.000 no 800.000" → accion=modificar_ultimo, \
+    tipo_eliminar=cheque, campo_a_cambiar=total, valor_nuevo=900000.\
+  * "La lluvia era en Fraga no en Erlicher" → accion=modificar_ultimo, tipo_eliminar=lluvia, \
+    campo_a_cambiar=campo, valor_nuevo=Fraga. También "cambiar el último gasto a 180 dólares", "el \
 gasto no era glifosato era urea", "asignale la tarea a Juan", "cambiá la tarea a prioridad baja", \
 "el flete era desde Erlicher", "el flete iba a Cargill no a Bunge". Poné tipo_eliminar con el \
 tipo de registro (gasto, lluvia, insumo, pago, cheque, credito, tarea, ingreso, flete, \
@@ -7117,7 +7122,8 @@ async def _wa_consultar(ident: dict, numero: str, intencion: dict) -> None:
 async def _wa_modificar_ultimo(ident: dict, numero: str, intencion: dict) -> None:
     """Modifica el último registro del tipo indicado. Pide confirmación."""
     tipo = (intencion.get("tipo_eliminar") or "ultimo").strip().lower()
-    if tipo not in ("gasto", "ingreso", "lluvia", "insumo", "pago", "tarea", "flete", "ultimo"):
+    if tipo not in ("gasto", "ingreso", "lluvia", "insumo", "pago", "cheque",
+                    "credito", "tarea", "flete", "analisis_suelo", "ultimo"):
         tipo = "ultimo"
     campo_cambiar = (intencion.get("campo_a_cambiar") or "").strip().lower()
     valor_nuevo = (intencion.get("valor_nuevo") or "").strip()
@@ -7196,6 +7202,25 @@ async def _wa_modificar_ultimo(ident: dict, numero: str, intencion: dict) -> Non
                 f = _parsear_fecha_natural(valor_nuevo)
                 if f:
                     patch["fecha_cobro"] = f
+        elif kind == "analisis_suelo":
+            # Permitimos corregir cualquier valor del análisis.
+            mapeos = {
+                "ph": "ph",
+                "n": "n_total", "n_total": "n_total", "nitrogeno": "n_total", "nitrógeno": "n_total",
+                "p": "p_disponible", "p_disponible": "p_disponible", "fosforo": "p_disponible", "fósforo": "p_disponible",
+                "k": "k", "potasio": "k",
+                "s": "s", "azufre": "s",
+                "mo": "materia_org", "materia_org": "materia_org", "materia_organica": "materia_org",
+                "zn": "zinc", "zinc": "zinc",
+                "b": "boro", "boro": "boro",
+                "laboratorio": "laboratorio", "lab": "laboratorio",
+            }
+            col = mapeos.get(cm)
+            if col == "laboratorio":
+                patch[col] = valor_nuevo[:100]
+            elif col:
+                try: patch[col] = float(valor_nuevo.replace(",", "."))
+                except Exception: pass
         elif kind == "tarea":
             # Editar tarea: titulo, descripcion, prioridad, fecha,
             # asignado (resuelto contra el equipo del user).
@@ -7490,7 +7515,8 @@ async def _kapso_aplicar_intencion(ident: dict, numero: str, intencion: dict,
 
     if accion == "eliminar":
         tipo = (intencion.get("tipo_eliminar") or "ultimo").strip().lower()
-        if tipo not in ("gasto", "ingreso", "lluvia", "insumo", "pago", "tarea", "flete", "ultimo"):
+        if tipo not in ("gasto", "ingreso", "lluvia", "insumo", "pago", "cheque",
+                        "credito", "tarea", "flete", "analisis_suelo", "ultimo"):
             tipo = "ultimo"
         cual = _detectar_cual_registro(intencion.get("_texto_crudo") or "")
         registro = await _wa_buscar_ultimo_registro(ident, tipo, cual)
