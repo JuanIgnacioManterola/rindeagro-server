@@ -2719,6 +2719,57 @@ async def _wa_actualizar_ultimo_cheque(ident: dict, numero: str, texto: str) -> 
     return True
 
 
+_TIPOS_CORRECCION = {
+    "lluvia": ("lluvia", "mm"),
+    "gasto": ("gasto", "total"),
+    "cheque": ("cheque", "total"),
+    "crédito": ("credito", "total"),
+    "credito": ("credito", "total"),
+    "pago": ("pago", "total"),
+    "tarea": ("tarea", "titulo"),
+    "ingreso": ("ingreso", "precio"),
+    "venta": ("ingreso", "precio"),
+    "flete": ("flete", "toneladas"),
+    "análisis": ("analisis_suelo", "ph"),
+    "analisis": ("analisis_suelo", "ph"),
+    "insumo": ("insumo", "cantidad"),
+}
+
+def _detectar_correccion(texto: str) -> dict | None:
+    """
+    Detecta frases del tipo 'la última X era Y no Z' / 'el último X era Y no Z'
+    y devuelve una intención modificar_ultimo con tipo + valor_nuevo. Si no
+    matchea, devuelve None y el flujo sigue al LLM.
+    """
+    n = _norm(texto)
+    # Patrón: "(la/el) (última/último) TIPO [cualquier cosa] era [de] NUEVO [unidad] no VIEJO"
+    m = re.search(
+        r"\b(?:la|el)\s+(?:(?:[úu]ltima)|(?:[úu]ltimo))\s+(" +
+        "|".join(re.escape(k) for k in _TIPOS_CORRECCION.keys()) +
+        r")\b.*?\bera\s+(?:de\s+)?([\d.,]+)[^\d]*?\s+no\b",
+        n, re.IGNORECASE)
+    if not m:
+        return None
+    tipo_raw = m.group(1).lower()
+    tipo_eliminar, campo_a_cambiar = _TIPOS_CORRECCION.get(tipo_raw, (None, None))
+    if not tipo_eliminar:
+        return None
+    valor_raw = m.group(2)
+    # "900.000" → "900000"; "1,5" → "1.5"
+    if valor_raw.count(".") > 0 and valor_raw.count(",") == 0:
+        valor = valor_raw.replace(".", "")
+    elif valor_raw.count(",") == 1 and valor_raw.count(".") == 0:
+        valor = valor_raw.replace(",", ".")
+    else:
+        valor = valor_raw.replace(".", "").replace(",", ".")
+    return {
+        "accion": "modificar_ultimo",
+        "tipo_eliminar": tipo_eliminar,
+        "campo_a_cambiar": campo_a_cambiar,
+        "valor_nuevo": valor,
+    }
+
+
 async def _kapso_texto_libre(ident: dict, numero: str, texto: str,
                              tarea_activa: dict = None, saltar_parecidos: bool = False) -> None:
     """
@@ -2726,6 +2777,14 @@ async def _kapso_texto_libre(ident: dict, numero: str, texto: str,
     clarísimo), después la IA si está configurada, y si no, el menú.
     """
     n = _norm(texto)
+
+    # Pre-detector determinístico de correcciones "última X era Y no Z".
+    # El LLM a veces las clasifica como nueva carga (p.ej. "lluvia era 30 mm no
+    # 25" → interpretaba como nueva lluvia de 30 mm). Corta ambigüedad.
+    _corr = _detectar_correccion(texto)
+    if _corr:
+        await _kapso_aplicar_intencion(ident, numero, _corr, texto)
+        return
 
     # Caso frecuente: después de cargar un cheque, el user manda número y/o
     # banco por separado. Lo asociamos al último cheque suyo sin re-cargar.
