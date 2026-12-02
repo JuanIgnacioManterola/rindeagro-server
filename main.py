@@ -6289,8 +6289,11 @@ async def _kapso_guardar_analisis_suelo(ident: dict, numero: str, datos: dict) -
         "campo_id": a.get("campo_id"),
         "fecha": a.get("fecha") or datetime.now(AR_TZ).date().isoformat(),
     }
+    # Deliberado: NO guardamos `notas`. Evitamos asesoramiento agronómico
+    # automatizado — si el LLM mete una recomendación ("pH bajo, aplicar..."),
+    # la descartamos. Solo guardamos valores crudos del análisis.
     for k in ("laboratorio", "n_total", "p_disponible", "k", "s",
-              "materia_org", "ph", "zinc", "boro", "notas"):
+              "materia_org", "ph", "zinc", "boro"):
         if a.get(k) is not None:
             payload[k] = a[k]
     await _sb_post("analisis_suelo", payload)
