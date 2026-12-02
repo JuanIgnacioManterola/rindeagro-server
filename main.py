@@ -5099,22 +5099,26 @@ Para INVITAR: si el user menciona el rol ("de administrador", "como operario", "
 finanzas") poné rol_invitado con uno de: "administrador", "operario", "admin_sin_finanzas". Si \
 menciona el número de teléfono ("el +54 9 11 1234-5678") poné telefono_invitado con los dígitos.
 - eliminar: quiere borrar el último registro recién cargado ("eliminar el último gasto", "borrar \
-la venta que cargué", "cancelar la última lluvia", "borrar ese cheque", "borrá el último flete"). \
-Poné tipo_eliminar con el tipo: "gasto", "ingreso", "lluvia", "insumo", "pago", "tarea" o \
-"flete". Si dice "el último" sin decir de qué tipo, poné tipo_eliminar="ultimo" (el servidor \
-busca el más reciente de cualquier tipo). El servidor sólo borra lo cargado en los últimos 30 \
-minutos (60 para tareas) y siempre pide confirmación.
-- modificar_ultimo: quiere corregir algo del último registro ("cambiar el último gasto a 180 \
-dólares", "el gasto no era glifosato era urea", "la lluvia era en Fraga no en Erlicher", "el \
-precio del cheque eran 10 millones", "asignale la tarea a Juan", "cambiá la tarea a prioridad \
-baja", "el flete era desde Erlicher", "el flete iba a Cargill no a Bunge"). Poné tipo_eliminar \
-con el tipo de registro (gasto, lluvia, insumo, pago, tarea, ingreso, flete), campo_a_cambiar \
-con QUÉ cambiar ("total", "descripcion", "campo", "precio", "cantidad", "fecha", "banco", \
-"numero", "beneficiario", "comprador", "titulo", "asignado", "prioridad", "destino", "patente", \
-"ctg", "toneladas", "cultivo") y valor_nuevo con el valor como string ("180" para montos, \
-"Urea" para descripción, "Fraga" para campo/origen de flete, "Agustina" para asignado, \
-"alta/media/baja" para prioridad, "Cargill" para destino, "ABD245" para patente). \
-El servidor sólo toca registros de los últimos 30 minutos (60 para tareas) y pide confirmación.
+la venta que cargué", "cancelar la última lluvia", "borrar ese cheque", "borrá el último flete", \
+"eliminar el último análisis de suelo"). Poné tipo_eliminar con el tipo: "gasto", "ingreso", \
+"lluvia", "insumo", "pago", "cheque" (solo cheques, no créditos), "credito" (solo cuotas de \
+crédito), "tarea", "flete" o "analisis_suelo". Si dice "el último" sin decir de qué tipo, poné \
+tipo_eliminar="ultimo" (el servidor busca el más reciente de cualquier tipo). El servidor sólo \
+borra lo cargado en los últimos 30 minutos (60 para tareas) y siempre pide confirmación.
+- modificar_ultimo: quiere corregir algo del último registro. OJO: si el user dice "la última X \
+era Y mm no Z", "el último cheque era A no B", "la lluvia era en Fraga no en Erlicher", eso es \
+MODIFICACION — el patrón "era NUEVO no VIEJO" significa que el user quiere corregir el valor \
+viejo por el nuevo, NO una nueva carga. También "cambiar el último gasto a 180 dólares", "el \
+gasto no era glifosato era urea", "asignale la tarea a Juan", "cambiá la tarea a prioridad baja", \
+"el flete era desde Erlicher", "el flete iba a Cargill no a Bunge". Poné tipo_eliminar con el \
+tipo de registro (gasto, lluvia, insumo, pago, cheque, credito, tarea, ingreso, flete, \
+analisis_suelo), campo_a_cambiar con QUÉ cambiar ("total", "mm", "descripcion", "campo", \
+"precio", "cantidad", "fecha", "banco", "numero", "beneficiario", "comprador", "titulo", \
+"asignado", "prioridad", "destino", "patente", "ctg", "toneladas", "cultivo") y valor_nuevo con \
+el valor nuevo como string ("180" para montos, "30" para mm, "Urea" para descripción, "Fraga" \
+para campo, "Agustina" para asignado, "alta/media/baja" para prioridad, "Cargill" para destino, \
+"ABD245" para patente). El servidor sólo toca registros de los últimos 30 minutos (60 para \
+tareas) y pide confirmación.
 
 Para eliminar y modificar_ultimo, si el user dice "la primera" / "la primer" / "la vieja" / \
 "la anterior" / "la de antes", el servidor va a buscar el más antiguo de la ventana en vez del \
@@ -5842,14 +5846,20 @@ async def _wa_buscar_ultimo_registro(ident: dict, tipo: str,
                     "label": f"Insumo · {_num(r.get('stock_actual') or 0)} "
                              f"{r.get('unidad') or ''} de {r.get('nombre') or ''}",
                     "creado_en": r["created_at"]}
-        if kind == "pago":
-            rows = await _sb_get("compromisos_pago", {
+        if kind in ("pago", "cheque", "credito"):
+            # Filtro por tipo específico si el user dijo "cheque" o "crédito".
+            params = {
                 "owner_id": f"eq.{owner_id}",
                 "created_at": f"gt.{corte}",
                 "select": "id,tipo,beneficiario,importe,moneda,fecha_cobro,created_at",
                 "order": f"created_at.{orden}",
                 "limit": "1",
-            }) or []
+            }
+            if kind == "cheque":
+                params["tipo"] = "eq.cheque"
+            elif kind == "credito":
+                params["tipo"] = "eq.cuota_credito"
+            rows = await _sb_get("compromisos_pago", params) or []
             if not rows:
                 return None
             r = rows[0]
@@ -5858,6 +5868,23 @@ async def _wa_buscar_ultimo_registro(ident: dict, tipo: str,
                              f"{r.get('moneda')} {_miles(r.get('importe') or 0)} a "
                              f"{r.get('beneficiario') or ''}",
                     "creado_en": r["created_at"]}
+        if kind == "analisis_suelo":
+            rows = await _sb_get("analisis_suelo", {
+                "usuario_id": f"eq.{owner_id}",
+                "creado_en": f"gt.{corte}",
+                "select": "id,laboratorio,fecha,creado_en,campo_id",
+                "order": f"creado_en.{orden}",
+                "limit": "1",
+            }) or []
+            if not rows:
+                return None
+            r = rows[0]
+            nombre_campo = next((c["nombre"] for c in ident.get("campos", [])
+                                 if c["id"] == r.get("campo_id")), "")
+            return {"kind": "analisis_suelo", "id": r["id"], "table": "analisis_suelo",
+                    "label": f"Análisis de suelo · {r.get('laboratorio') or 'sin lab'}"
+                             + (f" en {nombre_campo}" if nombre_campo else ""),
+                    "creado_en": r["creado_en"]}
         if kind == "tarea":
             # Las tareas usan su propia ventana (60 min vs 30 min del resto),
             # para cubrir el caso frecuente de "borrá la tarea de hace un rato"
@@ -5907,7 +5934,7 @@ async def _wa_buscar_ultimo_registro(ident: dict, tipo: str,
         # Probamos todos y nos quedamos con el más reciente (o el más antiguo
         # si el user pidió "la primera") por creado_en.
         candidatos = []
-        for k in ("gasto", "lluvia", "insumo", "pago", "tarea", "flete"):
+        for k in ("gasto", "lluvia", "insumo", "pago", "tarea", "flete", "analisis_suelo"):
             r = await _buscar(k)
             if r:
                 candidatos.append(r)
