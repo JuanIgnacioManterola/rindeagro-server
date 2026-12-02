@@ -6296,6 +6296,7 @@ async def _kapso_guardar_analisis_suelo(ident: dict, numero: str, datos: dict) -
     await _sb_post("analisis_suelo", payload)
     await _wa_clear_conv(numero)
     partes = [f"🧪 Análisis de suelo cargado en *{a.get('campo_nombre') or ''}*"]
+    partes.append(f"📅 {_wa_fecha_corta(payload['fecha'])}")
     if a.get("laboratorio"):
         partes.append(f"🏢 {a['laboratorio']}")
     valores = []
