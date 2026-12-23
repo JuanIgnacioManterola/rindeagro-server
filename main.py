@@ -9158,8 +9158,11 @@ async def dev_simular_bot(request: Request):
     accion = body.get("accion") or ""
     dry_run = body.get("dry_run", True)
     reset_conv = body.get("reset_conv", True)
-    if not (texto or accion) or not numero:
-        raise HTTPException(status_code=400, detail="faltan (texto|accion) o numero")
+    # Imagen opcional para testear OCR (factura, cheque, carta de porte, etc.)
+    image_b64 = body.get("image_base64") or ""
+    mime = body.get("mime_type") or "image/jpeg"
+    if not (texto or accion or image_b64) or not numero:
+        raise HTTPException(status_code=400, detail="faltan (texto|accion|image_base64) o numero")
 
     global _sb_post, _sb_patch, _sb_delete, _sb_upsert
 
@@ -9187,6 +9190,7 @@ async def dev_simular_bot(request: Request):
     orig_enviar_lista = getattr(kapso_mod, "enviar_lista", None)
     orig_enviar_imagen = getattr(kapso_mod, "enviar_imagen", None)
     orig_marcar_leido = kapso_mod.marcar_leido
+    orig_descargar_media = kapso_mod.descargar_media
 
     async def mock_texto(n, t):
         respuestas.append({"tipo": "texto", "texto": t})
@@ -9198,6 +9202,14 @@ async def dev_simular_bot(request: Request):
         respuestas.append({"tipo": "imagen", "url": u, "caption": caption})
     async def mock_marcar_leido(mid, escribiendo=False):
         return True
+    # Imagen: cuando el bot llame descargar_media(url), si viene image_b64 lo
+    # devolvemos sin tocar la red.
+    import base64 as _b64mod
+    _img_bytes = _b64mod.b64decode(image_b64) if image_b64 else b""
+    async def mock_descargar_media(url):
+        if image_b64 and url == "dry://image":
+            return _img_bytes
+        return await orig_descargar_media(url)
 
     # Patches de _sb_* para dry-run selectivo. `global` ya declarado arriba.
     orig_sb_post, orig_sb_patch, orig_sb_delete, orig_sb_upsert = (
@@ -9229,15 +9241,20 @@ async def dev_simular_bot(request: Request):
     if orig_enviar_lista: kapso_mod.enviar_lista = mock_lista
     if orig_enviar_imagen: kapso_mod.enviar_imagen = mock_imagen
     kapso_mod.marcar_leido = mock_marcar_leido
+    kapso_mod.descargar_media = mock_descargar_media
     _sb_post, _sb_patch, _sb_delete, _sb_upsert = (
         mock_sb_post, mock_sb_patch, mock_sb_delete, mock_sb_upsert)
 
     try:
+        tipo_m = "image" if image_b64 else ("interactive" if accion else "text")
         m = kapso_mod.MensajeWA(
             id=f"dry-{int(time.time()*1000)}",
-            tipo="interactive" if accion else "text",
+            tipo=tipo_m,
             desde=kapso_mod.normalizar_numero(numero),
             texto=texto, accion=accion,
+            media_url=("dry://image" if image_b64 else ""),
+            media_tipo=(mime if image_b64 else ""),
+            media_nombre=("test." + (mime.split("/", 1)[1] if "/" in mime else "jpg")) if image_b64 else "",
         )
         await _kapso_procesar(m)
     finally:
@@ -9246,6 +9263,7 @@ async def dev_simular_bot(request: Request):
         if orig_enviar_lista: kapso_mod.enviar_lista = orig_enviar_lista
         if orig_enviar_imagen: kapso_mod.enviar_imagen = orig_enviar_imagen
         kapso_mod.marcar_leido = orig_marcar_leido
+        kapso_mod.descargar_media = orig_descargar_media
         _sb_post, _sb_patch, _sb_delete, _sb_upsert = (
             orig_sb_post, orig_sb_patch, orig_sb_delete, orig_sb_upsert)
         _SIMULAR_LOCK.release()
