@@ -9243,9 +9243,20 @@ async def _kapso_procesar(m) -> None:
         await _wa_clear_conv(numero)
         conv = None
 
-    # Un adjunto sin conversación en curso: router decide qué OCR usar según
-    # el caption del archivo (si hay) y llama a la edge function correcta.
-    if m.tiene_media and not conv:
+    # Un adjunto nuevo descarta estados residuales y pasa por el router de
+    # adjuntos, salvo cuando el estado actual SÍ espera un adjunto (upload
+    # de archivo a una tarea). Antes bastaba con 'not conv', pero si al user
+    # le quedaba un estado residual (por ej. k_gasto_campo esperando elegir
+    # campo), el nuevo PDF caía al handler viejo y se cargaba con los datos
+    # de la factura anterior usando el caption para buscar el campo — caso
+    # real 2026-12-31: el user mandó "compra de insumos depositados en campo
+    # erlicher" y se cargó como gasto porque había un k_gasto_campo pendiente
+    # de un test anterior.
+    estados_esperan_adjunto = {"k_tarea_adjunto"}
+    if m.tiene_media and (not conv or conv.get("estado") not in estados_esperan_adjunto):
+        if conv:
+            print(f"[WA] descarto estado '{conv.get('estado')}' — llegó adjunto nuevo")
+            await _wa_clear_conv(numero)
         await _kapso_adjunto_router(ident, numero, m)
         return
 
