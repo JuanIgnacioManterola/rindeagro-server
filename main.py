@@ -3100,14 +3100,19 @@ async def _kapso_texto_libre(ident: dict, numero: str, texto: str,
     if _wa_puede(ident, "lluvias", "editar") and ("llov" in n or "mm" in n):
         mm = _extraer_numero(texto)
         campo = _buscar_campo(texto, ident.get("campos") or [])
+        # Fecha: "ayer", "anteayer", "15/12" o palabra suelta. Nunca "hoy" por
+        # default; si no se reconoce, _kapso_guardar_lluvia pone fecha=hoy.
+        fecha_lluvia = _parsear_fecha_natural(texto)
         if mm is not None:
             if campo:
-                await _kapso_guardar_lluvia(ident, numero, campo, mm)
+                await _kapso_guardar_lluvia(ident, numero, campo, mm, fecha=fecha_lluvia)
                 return
             datos = {"mm": mm}
+            if fecha_lluvia:
+                datos["fecha"] = fecha_lluvia
             if not await _kapso_pedir_campo(ident, numero, "k_lluvia_campo", datos, f"¿Dónde llovieron {_num(mm)} mm?"):
                 campo_unico = {"id": datos["campo_id"], "nombre": datos["campo_nombre"]}
-                await _kapso_guardar_lluvia(ident, numero, campo_unico, mm)
+                await _kapso_guardar_lluvia(ident, numero, campo_unico, mm, fecha=fecha_lluvia)
             return
 
     # Ver tareas: sólo si el texto parece una CONSULTA. Si tiene un verbo de
@@ -4926,16 +4931,19 @@ def _parsear_fecha_natural(texto: str) -> str | None:
     n = _norm(texto.strip())
     hoy = datetime.now(AR_TZ).date()
 
-    if n in ("hoy", "ahora"):
-        return hoy.isoformat()
-    if n in ("ayer",):
-        return (hoy - timedelta(days=1)).isoformat()
-    if n in ("anteayer", "antes de ayer", "antier"):
+    # Detector por palabra (sirve tanto si el texto es "ayer" como
+    # "ayer llovieron 25 mm en Erlicher"). anteayer antes que ayer para no
+    # matchear mal.
+    if re.search(r"\b(anteayer|antier|antes\s+de\s+ayer)\b", n):
         return (hoy - timedelta(days=2)).isoformat()
-    if n in ("mañana", "manana"):
-        return (hoy + timedelta(days=1)).isoformat()
-    if n in ("pasado", "pasado mañana", "pasado manana"):
+    if re.search(r"\bayer\b", n):
+        return (hoy - timedelta(days=1)).isoformat()
+    if re.search(r"\bpasado\s+ma[nñ]ana\b", n):
         return (hoy + timedelta(days=2)).isoformat()
+    if re.search(r"\bma[nñ]ana\b", n):
+        return (hoy + timedelta(days=1)).isoformat()
+    if n in ("hoy", "ahora") or re.search(r"\bhoy\b", n):
+        return hoy.isoformat()
     if ("proxima semana" in n or "próxima semana" in n or
             "semana que viene" in n or "en 1 semana" in n or "en una semana" in n):
         return (hoy + timedelta(days=7)).isoformat()
