@@ -1204,7 +1204,7 @@ def _detectar_tipo_adjunto(texto: str) -> str | None:
         return "gasto_estr"
     if re.search(r"\b(pulverizadora|tractor|cosechadora|sembradora|camioneta|camion|maquinaria|herramienta)\b", n):
         return "activo"
-    if re.search(r"\b(factura|remito|comprobante|ticket|insumo)\b", n):
+    if re.search(r"\b(factura|remito|comprobante|ticket|insumos?|compra|compre|compr[eé]|adquisici[oó]n|boleta)\b", n):
         return "factura"
     return None
 
@@ -1456,6 +1456,65 @@ async def _kapso_procesar_ocr_activo(ident: dict, numero: str, contenido: bytes,
         [("act_ok", "✅ Sí, cargalo"), ("act_cancel", "❌ Cancelar")])
 
 
+async def _kapso_flujo_factura_items(ident: dict, numero: str, items: list,
+                                      url: str, path: str) -> None:
+    """Agrupa los items leídos por rubro, arma el resumen y pide campo."""
+    # Un gasto por rubro: una factura con glifosato y urea son dos gastos
+    # (herbicidas y fertilizantes), así cada uno cae en su rubro en la web.
+    # Lo que no se pueda clasificar va a "otros".
+    por_rubro: dict = {}
+    for it in items:
+        rubro = _rubro_de_factura(it.get("tipo"))
+        g = por_rubro.setdefault(rubro, {"rubro": rubro, "nombres": [], "total": 0.0,
+                                         "items": []})
+        g["nombres"].append(str(it.get("nombre") or "insumo"))
+        g["total"] += _subtotal_renglon(it)
+        g["items"].append(it)
+
+    gastos = []
+    for g in por_rubro.values():
+        gasto = {
+            "rubro": g["rubro"],
+            "descripcion": ", ".join(g["nombres"][:4])[:300],
+            "total_de_usd": round(g["total"], 2),
+            "factura_url": url,
+            "factura_path": path,
+            "factura_tipo": "factura",
+        }
+        if len(g["items"]) == 1:
+            it = g["items"][0]
+            gasto.update({k: it.get(k) for k in ("cantidad", "unidad", "precio_unitario")})
+        gastos.append(gasto)
+    total = sum(g["total_de_usd"] for g in gastos)
+    datos = {"gastos": gastos}
+
+    resumen = ["🧾 *Leí la factura:*", ""]
+    for it in items[:6]:
+        linea = f"• {str(it.get('nombre') or 'insumo')}"
+        if it.get("cantidad"):
+            unid = it.get("unidad") or ""
+            linea += f" — {_num(it['cantidad'])} {unid}".rstrip()
+        if it.get("precio_unitario"):
+            linea += f" @ USD {_num(it['precio_unitario'])}"
+        sub = _subtotal_renglon(it)
+        if sub > 0:
+            linea += f"  →  USD {_num(round(sub, 2))}"
+        resumen.append(linea)
+    if len(items) > 6:
+        resumen.append(f"_y {len(items) - 6} renglón/es más_")
+    if total > 0:
+        resumen.append("")
+        resumen.append(f"💰 *TOTAL: USD {_num(round(total, 2))}*")
+    if len(gastos) > 1:
+        resumen.append("_Lo separo en " + ", ".join(
+            f"{g['rubro'].capitalize()} USD {_num(g['total_de_usd'])}" for g in gastos) + "._")
+
+    if await _kapso_pedir_campo(ident, numero, "k_gasto_campo", datos,
+                                "\n".join(resumen) + "\n\n¿A qué campo lo cargo?"):
+        return
+    await _kapso_guardar_gasto(ident, numero, datos)
+
+
 async def _kapso_gasto_desde_archivo(ident: dict, numero: str, m) -> None:
     """Foto o PDF de una factura → gasto cargado."""
     if not _wa_puede(ident, "gastos", "editar"):
@@ -1487,55 +1546,7 @@ async def _kapso_gasto_desde_archivo(ident: dict, numero: str, m) -> None:
         return
 
     url = await _sb_storage_subir("insumos-facturas", path, contenido, m.media_tipo)
-
-    # Un gasto por rubro: una factura con glifosato y urea son dos gastos
-    # (herbicidas y fertilizantes), así cada uno cae en su rubro en la web.
-    # Lo que no se pueda clasificar va a "otros".
-    por_rubro: dict = {}
-    for it in items:
-        rubro = _rubro_de_factura(it.get("tipo"))
-        g = por_rubro.setdefault(rubro, {"rubro": rubro, "nombres": [], "total": 0.0,
-                                         "items": []})
-        g["nombres"].append(str(it.get("nombre") or "insumo"))
-        g["total"] += _subtotal_renglon(it)
-        g["items"].append(it)
-
-    gastos = []
-    for g in por_rubro.values():
-        gasto = {
-            "rubro": g["rubro"],
-            "descripcion": ", ".join(g["nombres"][:4])[:300],
-            "total_de_usd": round(g["total"], 2),
-            "factura_url": url,
-            "factura_path": path,
-            "factura_tipo": "factura",
-        }
-        if len(g["items"]) == 1:   # con un solo producto, guardamos el detalle
-            it = g["items"][0]
-            gasto.update({k: it.get(k) for k in ("cantidad", "unidad", "precio_unitario")})
-        gastos.append(gasto)
-    total = sum(g["total_de_usd"] for g in gastos)
-    datos = {"gastos": gastos}
-
-    resumen = ["Leí la factura 👇", ""]
-    for it in items[:4]:
-        linea = str(it.get("nombre") or "insumo")
-        if it.get("cantidad"):
-            linea += f" — {_num(it['cantidad'])} {it.get('unidad') or ''}".rstrip()
-        resumen.append(linea)
-    if len(items) > 4:
-        resumen.append(f"_y {len(items) - 4} renglón/es más_")
-    if total > 0:
-        resumen.append("")
-        resumen.append(f"*USD {_num(round(total, 2))}*")
-    if len(gastos) > 1:
-        resumen.append("_Lo separo en " + ", ".join(
-            f"{g['rubro'].capitalize()} USD {_num(g['total_de_usd'])}" for g in gastos) + "._")
-
-    if await _kapso_pedir_campo(ident, numero, "k_gasto_campo", datos,
-                                "\n".join(resumen) + "\n\n¿A qué campo lo cargo?"):
-        return
-    await _kapso_guardar_gasto(ident, numero, datos)
+    await _kapso_flujo_factura_items(ident, numero, items, url, path)
 
 
 async def _kapso_finalizar_gasto_multi(ident: dict, numero: str, datos: dict) -> None:
@@ -8695,13 +8706,13 @@ async def _kapso_procesar(m) -> None:
             return
         await _wa_clear_conv(numero)
         if accion == "adj_factura":
-            # Reusa el flujo existente de factura (que hace OCR + guarda gasto)
-            # Necesitamos un m simulado. Simplificamos: llamamos al OCR directo
-            # y guardamos como factura genérica adjunta si no hay items.
+            if not _wa_puede(ident, "gastos", "editar"):
+                await kapso.enviar_texto(numero, "Tu usuario no tiene permiso para cargar gastos.")
+                return
             items = await _ocr_factura(contenido, mime)
+            url_publica = f"{_sb_url()}/storage/v1/object/public/insumos-facturas/{path}"
             if not items:
-                datos = {"gasto": {"factura_url":
-                                    f"{_sb_url()}/storage/v1/object/public/insumos-facturas/{path}",
+                datos = {"gasto": {"factura_url": url_publica,
                                     "factura_path": path, "factura_tipo": "factura"}}
                 if not await _kapso_pedir_campo(ident, numero, "k_gasto_campo", datos,
                                                 "No pude leer los renglones. "
@@ -8709,8 +8720,7 @@ async def _kapso_procesar(m) -> None:
                     await _wa_set_conv(numero, "k_gasto_rubro", datos)
                     await _kapso_pedir_rubro(numero)
                 return
-            await kapso.enviar_texto(numero, f"🧾 Leí {len(items)} renglones de la factura. "
-                                              "Seguimos en la app o mandame el detalle acá.")
+            await _kapso_flujo_factura_items(ident, numero, items, url_publica, path)
             return
         if accion == "adj_cheque":
             await _kapso_procesar_ocr_pago(ident, numero, contenido, mime, nombre, path, "cheque")
