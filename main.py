@@ -5171,6 +5171,7 @@ ESQUEMA_INTENCION = {
         "cultivo":         {"type": "string"},
         "toneladas":       {"type": "number"},
         "precio_tn_usd":   {"type": "number"},
+        "precio_tn_ars":   {"type": "number"},
         "comprador":       {"type": "string"},
         # Pago
         "tipo_pago":       {"type": "string"},
@@ -5260,7 +5261,7 @@ ESQUEMA_INTENCION = {
     },
     "required": ["accion", "tarea_id", "nota", "campo_id", "rubro", "monto_usd", "monto_ars",
                  "descripcion", "mm", "nombre_invitado",
-                 "cultivo", "toneladas", "precio_tn_usd", "comprador",
+                 "cultivo", "toneladas", "precio_tn_usd", "precio_tn_ars", "comprador",
                  "tipo_pago", "beneficiario", "fecha_venc",
                  "banco", "numero_cheque",
                  "tipo_insumo", "cantidad", "unidad",
@@ -5408,8 +5409,10 @@ Nombre del campo: el user dice el nombre del campo de forma suelta ("en escondid
 palabra: "escondida" = "La Escondida", "loma" = "La Loma Alta". Siempre devolvé campo_id si \
 hay un campo del user que parezca razonable; sólo dejalo null si no mencionó ningún campo.
 - lluvia: llovió. mm es la cantidad. Si menciona fecha ("ayer", "15/12"), ponela en fecha_venc.
-- ingreso: vendió cereal. cultivo (soja/maiz/trigo/girasol/sorgo), toneladas, precio_tn_usd, \
-comprador (si menciona), campo_id si lo indica.
+- ingreso: vendió cereal. cultivo (soja/maiz/trigo/girasol/sorgo), toneladas, precio_tn_usd \
+(si el precio está en USD / dólares) O precio_tn_ars (si está en pesos / ARS; ej "520.000 \
+pesos por tonelada" → precio_tn_ars=520000), comprador (si menciona), campo_id si lo indica. \
+Nunca ambos — el que corresponda a la moneda del precio.
 - pago: cheque, crédito u otro compromiso. tipo_pago entre cheque, cuota_credito, otro. \
 beneficiario, monto_usd o monto_ars, fecha_venc (vencimiento o cobro). Para cheques, si el \
 mensaje menciona el banco emisor ("Banco Macro", "del Nación", "Galicia") ponelo en banco, y si \
@@ -8298,13 +8301,26 @@ async def _kapso_aplicar_intencion(ident: dict, numero: str, intencion: dict,
         return True
 
     # ── Ingreso (venta de cereal) ────────────────────
-    if accion == "ingreso" and intencion.get("toneladas") and intencion.get("precio_tn_usd"):
+    if accion == "ingreso" and intencion.get("toneladas") and (
+            intencion.get("precio_tn_usd") or intencion.get("precio_tn_ars")):
         if not _wa_puede(ident, "ingresos", "editar"):
             return False
         cultivo = (intencion.get("cultivo") or "").strip()
+        # Si el precio viene en ARS, convertir a USD con el dólar compra
+        # (venta de cereal → el banco compra USD al productor).
+        if intencion.get("precio_tn_usd"):
+            precio_usd = float(intencion["precio_tn_usd"])
+        else:
+            tc = await _dolar_compra()
+            if not tc or tc <= 0:
+                await kapso.enviar_texto(
+                    numero,
+                    "No pude convertir el precio en pesos a USD. Probá con el precio en dólares.")
+                return True
+            precio_usd = round(float(intencion["precio_tn_ars"]) / tc, 2)
         datos = {"ingreso": {
             "tn": float(intencion["toneladas"]),
-            "precio": float(intencion["precio_tn_usd"]),
+            "precio": precio_usd,
         }}
         if intencion.get("comprador"):
             datos["ingreso"]["comprador"] = intencion["comprador"]
