@@ -3102,7 +3102,9 @@ async def _kapso_texto_libre(ident: dict, numero: str, texto: str,
         campo = _buscar_campo(texto, ident.get("campos") or [])
         # Fecha: "ayer", "anteayer", "15/12" o palabra suelta. Nunca "hoy" por
         # default; si no se reconoce, _kapso_guardar_lluvia pone fecha=hoy.
-        fecha_lluvia = _parsear_fecha_natural(texto)
+        # pasado=True → DD/MM que ya pasó este año se queda este año (porque
+        # una lluvia es un hecho del pasado, no del futuro).
+        fecha_lluvia = _parsear_fecha_natural(texto, pasado=True)
         if mm is not None:
             if campo:
                 await _kapso_guardar_lluvia(ident, numero, campo, mm, fecha=fecha_lluvia)
@@ -3286,10 +3288,10 @@ async def _kapso_desde_ia(ident: dict, numero: str, resultado: dict) -> bool:
             if re.match(r"^\d{4}-\d{2}-\d{2}$", str(fecha_raw)):
                 fecha_lluvia = str(fecha_raw)
             else:
-                fecha_lluvia = _parsear_fecha_natural(str(fecha_raw))
+                fecha_lluvia = _parsear_fecha_natural(str(fecha_raw), pasado=True)
         if not fecha_lluvia:
             texto_crudo = resultado.get("_texto_crudo") or ""
-            fecha_lluvia = _parsear_fecha_natural(texto_crudo)
+            fecha_lluvia = _parsear_fecha_natural(texto_crudo, pasado=True)
         if not campo:
             datos = {"mm": float(d["mm"])}
             if fecha_lluvia:
@@ -4923,10 +4925,14 @@ def _parsear_plata(texto: str) -> float | None:
     return valor
 
 
-def _parsear_fecha_natural(texto: str) -> str | None:
+def _parsear_fecha_natural(texto: str, pasado: bool = False) -> str | None:
     """
     Convierte 'mañana', '15/12', 'próxima semana', 'en 30 días' a ISO 'YYYY-MM-DD'.
     None si no se reconoce.
+
+    pasado=True → cuando DD/MM o 'mes día' ya pasó este año, se queda en el
+    año actual (uso típico: lluvia, gasto). Default False asume futuro
+    (uso típico: tarea, cheque, vencimiento).
     """
     n = _norm(texto.strip())
     hoy = datetime.now(AR_TZ).date()
@@ -4959,8 +4965,9 @@ def _parsear_fecha_natural(texto: str) -> str | None:
             anio += 2000
         try:
             fecha = datetime(anio, mo, d).date()
-            # Si fue DD/MM sin año y ya pasó, asumir año que viene
-            if not y and fecha < hoy:
+            # DD/MM sin año: si ya pasó, asumir año que viene; salvo que el
+            # contexto sea "pasado" (lluvia, gasto), entonces se queda este año.
+            if not y and fecha < hoy and not pasado:
                 fecha = datetime(anio + 1, mo, d).date()
             return fecha.isoformat()
         except Exception:
@@ -4984,7 +4991,7 @@ def _parsear_fecha_natural(texto: str) -> str | None:
         mo = meses[m.group(2)]
         try:
             fecha = datetime(hoy.year, mo, d).date()
-            if fecha < hoy:
+            if fecha < hoy and not pasado:
                 fecha = datetime(hoy.year + 1, mo, d).date()
             return fecha.isoformat()
         except Exception:
@@ -9529,7 +9536,15 @@ async def dev_simular_bot(request: Request):
     secret = os.environ.get("DEV_SECRET", "")
     if not secret or request.headers.get("x-dev-secret", "") != secret:
         raise HTTPException(status_code=401, detail="forbidden")
-    body = await request.json()
+    # Robusto a payloads que vienen con otro encoding (algún curl manda latin1).
+    raw = await request.body()
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        try:
+            body = json.loads(raw.decode("latin-1"))
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"body no decodable: {e}")
     texto = (body.get("texto") or "").strip()
     numero = body.get("numero") or ""
     accion = body.get("accion") or ""
