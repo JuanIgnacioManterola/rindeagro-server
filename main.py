@@ -1283,7 +1283,8 @@ async def _kapso_adjunto_router(ident: dict, numero: str, m) -> None:
         await _kapso_stock_desde_archivo(ident, numero, m)
         return
     if tipo_adj == "carta_porte":
-        await _kapso_procesar_ocr_cp(ident, numero, contenido, m.media_tipo, nombre, path)
+        await _kapso_procesar_ocr_cp(ident, numero, contenido, m.media_tipo, nombre, path,
+                                      caption=m.texto or "")
         return
     if tipo_adj in ("cheque", "credito"):
         await _kapso_procesar_ocr_pago(ident, numero, contenido, m.media_tipo,
@@ -1300,7 +1301,8 @@ async def _kapso_adjunto_router(ident: dict, numero: str, m) -> None:
 
 
 async def _kapso_procesar_ocr_cp(ident: dict, numero: str, contenido: bytes,
-                                  mime: str, nombre: str, path: str) -> None:
+                                  mime: str, nombre: str, path: str,
+                                  caption: str = "") -> None:
     if not _wa_puede(ident, "gastos", "editar"):
         await kapso.enviar_texto(numero, "Tu usuario no tiene permiso para cargar fletes.")
         return
@@ -1310,8 +1312,23 @@ async def _kapso_procesar_ocr_cp(ident: dict, numero: str, contenido: bytes,
         await kapso.enviar_texto(numero, "No pude leer la carta de porte. Cargala desde la app.")
         return
     url = await _sb_storage_subir("insumos-facturas", path, contenido, mime)
+
+    # Detectar campo origen: primero por caption, después por lo que leyó el OCR
+    # (nombre de establecimiento o localidad).
+    campos_user = ident.get("campos") or []
+    campo_origen = None
+    for src in (caption, data.get("establecimiento_origen"), data.get("origen"),
+                data.get("localidad_origen")):
+        if not src:
+            continue
+        c = _buscar_campo(str(src), campos_user)
+        if c:
+            campo_origen = c
+            break
+
     datos = {"flete": {
-        "campo_id": None,
+        "campo_id": campo_origen["id"] if campo_origen else None,
+        "campo_nombre": campo_origen["nombre"] if campo_origen else None,
         "cultivo": (data.get("cultivo") or "").lower() or None,
         "fecha": data.get("fecha") or datetime.now(AR_TZ).date().isoformat(),
         "patente_camion": data.get("patente_camion"),
@@ -1329,8 +1346,17 @@ async def _kapso_procesar_ocr_cp(ident: dict, numero: str, contenido: bytes,
         "humedad_porcentaje": data.get("humedad_porcentaje"),
         "archivo_url": url, "archivo_path": path,
     }}
+    # Si no pudimos determinar el campo origen, pedirlo antes de confirmar
+    # (la tabla fletes requiere campo_id NOT NULL).
+    if not campo_origen:
+        await _kapso_pedir_campo(ident, numero, "k_cp_campo", datos,
+            "🚚 Leí la carta de porte pero no pude identificar el campo de origen.\n\n"
+            "¿Desde qué campo salió esta carga?")
+        return
+
     await _wa_set_conv(numero, "k_cp_confirmar", datos)
     partes = ["🚚 *Entendí esta carta de porte:*"]
+    partes.append(f"📍 Origen: *{campo_origen['nombre']}*")
     if data.get("cultivo"):
         partes.append(f"🌾 Cultivo: *{data['cultivo']}*")
     if data.get("toneladas"):
@@ -1338,7 +1364,7 @@ async def _kapso_procesar_ocr_cp(ident: dict, numero: str, contenido: bytes,
     if data.get("patente_camion"):
         partes.append(f"🚛 Patente: {data['patente_camion']}")
     if data.get("empresa_destino") or data.get("destino"):
-        partes.append(f"📍 Destino: {data.get('empresa_destino') or data.get('destino')}")
+        partes.append(f"🏭 Destino: {data.get('empresa_destino') or data.get('destino')}")
     if data.get("ctg"):
         partes.append(f"🧾 CTG: {data['ctg']}")
     partes.append("\n¿La cargo así?")
@@ -3842,6 +3868,37 @@ async def _kapso_flujo(ident: dict, numero: str, m, conv: dict) -> None:
         await _kapso_guardar_flete(ident, numero, datos)
         return
 
+    if estado == "k_cp_campo":
+        campo = None
+        if accion.startswith("campo:"):
+            cid = accion.split(":", 1)[1]
+            campo = next((c for c in ident.get("campos", []) if c["id"] == cid), None)
+        if not campo:
+            campo = _buscar_campo(texto, ident.get("campos") or [])
+        if not campo:
+            await kapso.enviar_texto(numero, "No reconocí ese campo. Tocá uno de la lista de arriba.")
+            return
+        datos.setdefault("flete", {})["campo_id"] = campo["id"]
+        datos["flete"]["campo_nombre"] = campo["nombre"]
+        f = datos["flete"]
+        await _wa_set_conv(numero, "k_cp_confirmar", datos)
+        partes = ["🚚 *Entendí esta carta de porte:*"]
+        partes.append(f"📍 Origen: *{campo['nombre']}*")
+        if f.get("cultivo"):
+            partes.append(f"🌾 Cultivo: *{f['cultivo']}*")
+        if f.get("toneladas"):
+            partes.append(f"⚖️ Toneladas: *{_num(f['toneladas'])}*")
+        if f.get("patente_camion"):
+            partes.append(f"🚛 Patente: {f['patente_camion']}")
+        if f.get("empresa_destino") or f.get("destino"):
+            partes.append(f"🏭 Destino: {f.get('empresa_destino') or f.get('destino')}")
+        if f.get("ctg"):
+            partes.append(f"🧾 CTG: {f['ctg']}")
+        partes.append("\n¿La cargo así?")
+        await kapso.enviar_botones(numero, "\n".join(partes),
+            [("cp_ok", "✅ Sí, cargala"), ("cp_cancel", "❌ Cancelar")])
+        return
+
     if estado == "k_stock_campo":
         campo = None
         if accion.startswith("campo:"):
@@ -6331,6 +6388,12 @@ async def _kapso_guardar_flete(ident: dict, numero: str, datos: dict) -> None:
             payload[k] = f[k]
     flete_row = await _sb_post("fletes", payload)
     flete_id = (flete_row or {}).get("id")
+    if not flete_id:
+        await _wa_clear_conv(numero)
+        await kapso.enviar_texto(numero,
+            "No pude guardar el flete en la base de datos. "
+            "Fijate que el campo de origen esté cargado y volvé a intentar.")
+        return
     await _wa_clear_conv(numero)
 
     # Crear gasto espejo si tenemos campo + precio. Sin campo_id no se puede
@@ -9269,7 +9332,7 @@ async def _kapso_procesar(m) -> None:
                               "k_ing_confirmar", "k_lluvia_confirmar",
                               "k_elim_confirmar", "k_mod_confirmar",
                               "k_tarea_adjunto",
-                              "k_adjunto_tipo", "k_cp_confirmar",
+                              "k_adjunto_tipo", "k_cp_confirmar", "k_cp_campo",
                               "k_pago_confirmar", "k_estr_confirmar",
                               "k_act_confirmar", "k_stock_campo",
                               "k_stock_confirmar"}
