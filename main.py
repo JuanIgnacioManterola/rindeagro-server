@@ -3014,6 +3014,15 @@ async def _kapso_texto_libre(ident: dict, numero: str, texto: str,
     intento = _intento_cargar(texto)
     tiene_dato = bool(_parsear_plata(texto) or re.search(r"\b\d+\s*mm\b", n)
                       or re.search(r"\b\d+\s*(tn|toneladas?|kg|litros?|bolsas?)\b", n))
+    # Caso específico: "crear/anotar/cargá/hacé tarea <descripción con verbo
+    # agronómico>" tiene suficiente info para que el LLM arme la tarea sin
+    # pasar por el flujo guiado paso a paso.
+    if intento == "tarea" and not tiene_dato:
+        if re.search(r"\b(sembrar|fumigar|pulverizar|aplicar|cosechar|arar|rastrear|"
+                     r"revisar|controlar|regar|fertilizar|limpiar|reparar|comprar|"
+                     r"llevar|traer|visitar|medir|muestrear|cortar|arreglar|"
+                     r"preparar|cargar\s+camion|descargar)\b", n):
+            tiene_dato = True
     if intento and not tiene_dato:
         if intento == "gasto" and _wa_puede(ident, "gastos", "editar"):
             await _kapso_gasto_guiado(ident, numero)
@@ -3226,6 +3235,7 @@ async def _kapso_texto_libre(ident: dict, numero: str, texto: str,
         usuario_ia = {"id": ident["owner_id"], "campos": ident.get("campos") or []}
         resultado = await interpretar_con_ia(texto, usuario_ia, api_key)
         if resultado and resultado.get("confianza") in ("alta", "media"):
+            resultado["_texto_crudo"] = texto
             manejado = await _kapso_desde_ia(ident, numero, resultado)
             if manejado:
                 return
@@ -3263,14 +3273,29 @@ async def _kapso_desde_ia(ident: dict, numero: str, resultado: dict) -> bool:
         campo = _buscar_campo(resultado["campo_nombre"], ident.get("campos") or [])
 
     if tipo == "lluvia" and d.get("mm"):
+        # Resolver fecha si el user dijo "ayer", "15/12", etc. Tomamos el texto
+        # crudo porque el LLM a veces devuelve la palabra sin resolver.
+        fecha_lluvia = None
+        fecha_raw = d.get("fecha") or d.get("fecha_venc")
+        if fecha_raw:
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", str(fecha_raw)):
+                fecha_lluvia = str(fecha_raw)
+            else:
+                fecha_lluvia = _parsear_fecha_natural(str(fecha_raw))
+        if not fecha_lluvia:
+            texto_crudo = resultado.get("_texto_crudo") or ""
+            fecha_lluvia = _parsear_fecha_natural(texto_crudo)
         if not campo:
             datos = {"mm": float(d["mm"])}
+            if fecha_lluvia:
+                datos["fecha"] = fecha_lluvia
             if not await _kapso_pedir_campo(ident, numero, "k_lluvia_campo", datos,
                                             f"¿Dónde llovieron {_num(d['mm'])} mm?"):
                 campo = {"id": datos["campo_id"], "nombre": datos["campo_nombre"]}
             else:
                 return True
-        await _kapso_guardar_lluvia(ident, numero, campo, float(d["mm"]))
+        await _kapso_guardar_lluvia(ident, numero, campo, float(d["mm"]),
+                                     fecha=fecha_lluvia)
         return True
 
     if tipo == "gasto" and d.get("total_usd"):
@@ -4903,6 +4928,10 @@ def _parsear_fecha_natural(texto: str) -> str | None:
 
     if n in ("hoy", "ahora"):
         return hoy.isoformat()
+    if n in ("ayer",):
+        return (hoy - timedelta(days=1)).isoformat()
+    if n in ("anteayer", "antes de ayer", "antier"):
+        return (hoy - timedelta(days=2)).isoformat()
     if n in ("mañana", "manana"):
         return (hoy + timedelta(days=1)).isoformat()
     if n in ("pasado", "pasado mañana", "pasado manana"):
