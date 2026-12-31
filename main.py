@@ -5618,6 +5618,20 @@ async def _dolar_venta() -> float:
     return float(cache_precios.get("bna") or 1400)
 
 
+async def _dolar_compra() -> float:
+    """Dólar BNA divisa compra (el que usa el banco al comprar USD, usado
+    para INGRESOS: cuando el productor recibe pesos y los pasa a USD).
+    Cachea 30 min; fallback al dólar venta si no está disponible."""
+    try:
+        rows = await _sb_get("v_precio_dolar_actual", {"select": "divisa_compra", "limit": "1"})
+        v = float((rows or [{}])[0].get("divisa_compra") or 0)
+        if v > 100:
+            return v
+    except Exception as e:
+        print(f"[DOLAR] error leyendo divisa_compra: {e}")
+    return await _dolar_venta()
+
+
 async def _wa_terceros_conocidos(ident: dict) -> list[str]:
     """Lista única de compradores + beneficiarios que el user ya usó, para que
     Claude resuelva nombres parciales ("cerealista" → "Cerealista Moldes")."""
