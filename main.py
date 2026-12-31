@@ -1189,8 +1189,8 @@ async def _ocr_llamar(slug: str, contenido: bytes, mime: str, extra: dict = None
 
 def _detectar_tipo_adjunto(texto: str) -> str | None:
     """Detecta qué tipo de documento es por el caption del archivo.
-    Devuelve: 'factura', 'cheque', 'credito', 'carta_porte', 'gasto_estr', 'activo'
-    o None si no puede decidir."""
+    Devuelve: 'factura', 'stock', 'cheque', 'credito', 'carta_porte',
+    'gasto_estr', 'activo' o None si no puede decidir."""
     n = _norm(texto or "")
     if not n:
         return None
@@ -1204,6 +1204,11 @@ def _detectar_tipo_adjunto(texto: str) -> str | None:
         return "gasto_estr"
     if re.search(r"\b(pulverizadora|tractor|cosechadora|sembradora|camioneta|camion|maquinaria|herramienta)\b", n):
         return "activo"
+    # Stock ANTES que factura: "compra para stock", "depositado en galpón",
+    # "para el depósito" quieren decir que va al stock, NO a gasto aplicado.
+    if re.search(r"\b(dep(o|ó)sit(o|ar|ados?|adas?)|stock|almac(e|é)n(ar|ado|ados)?|"
+                 r"galp(o|ó)n|guardar|para\s+guardar|para\s+stock|para\s+el\s+dep)\b", n):
+        return "stock"
     if re.search(r"\b(factura|remito|comprobante|ticket|insumos?|compra|compre|compr[eé]|adquisici[oó]n|boleta)\b", n):
         return "factura"
     return None
@@ -1254,11 +1259,13 @@ async def _kapso_adjunto_router(ident: dict, numero: str, m) -> None:
             "path": path, "url": url, "mime": m.media_tipo,
             "nombre": nombre,
         })
-        await kapso.enviar_botones(
-            numero, "📎 ¿Qué es este archivo?",
-            [("adj_factura", "🧾 Factura"),
-             ("adj_cheque", "💳 Cheque"),
-             ("adj_cp", "🚚 Carta porte")])
+        await kapso.enviar_lista(
+            numero, "📎 ¿Qué es este archivo?", "Elegir tipo",
+            [("adj_factura", "🧾 Factura (gasto)", "Insumos ya aplicados al cultivo"),
+             ("adj_stock",   "📦 Insumos al stock", "Van al depósito para usarse después"),
+             ("adj_cheque",  "💳 Cheque", "Pago emitido / compromiso"),
+             ("adj_cp",      "🚚 Carta de porte", "Flete de granos")],
+            "Tipos")
         return
 
     # 3. Si detecté, llamo directo al OCR
@@ -1271,6 +1278,9 @@ async def _kapso_adjunto_router(ident: dict, numero: str, m) -> None:
 
     if tipo_adj == "factura":
         await _kapso_gasto_desde_archivo(ident, numero, m)
+        return
+    if tipo_adj == "stock":
+        await _kapso_stock_desde_archivo(ident, numero, m)
         return
     if tipo_adj == "carta_porte":
         await _kapso_procesar_ocr_cp(ident, numero, contenido, m.media_tipo, nombre, path)
@@ -1547,6 +1557,140 @@ async def _kapso_gasto_desde_archivo(ident: dict, numero: str, m) -> None:
 
     url = await _sb_storage_subir("insumos-facturas", path, contenido, m.media_tipo)
     await _kapso_flujo_factura_items(ident, numero, items, url, path)
+
+
+def _unidad_de_item(unidad_txt: str) -> str:
+    """Normaliza la unidad leída del OCR a las que soporta stock_insumos."""
+    u = _norm(unidad_txt or "")
+    if u in ("l", "lts", "lt", "litros", "litro"): return "litros"
+    if u in ("kg", "kilos", "kilo", "kilogramo", "kilogramos"): return "kg"
+    if u in ("dosis", "dosi"): return "dosis"
+    if u in ("bolsa", "bolsas"): return "bolsas"
+    return "unidades"
+
+
+async def _kapso_flujo_stock_items(ident: dict, numero: str, items: list,
+                                    url: str, path: str) -> None:
+    """Agrupa los items para cargarlos al stock de un campo (ubicación).
+    Primero pide el campo. En la confirmación se insertan N filas en stock_insumos."""
+    # Armar la lista de insumos a cargar
+    insumos = []
+    for it in items:
+        if not it.get("nombre"):
+            continue
+        tipo_norm = _norm(str(it.get("tipo") or ""))
+        tipo = tipo_norm if tipo_norm in RUBROS_FACTURA else "otros"
+        # stock_insumos.tipo no acepta "otros" en algunos usos, pero sí en el schema
+        cantidad = float(it.get("cantidad") or 0)
+        if cantidad <= 0:
+            continue
+        insumos.append({
+            "nombre": str(it["nombre"])[:200],
+            "tipo": tipo,
+            "unidad": _unidad_de_item(it.get("unidad") or ""),
+            "cantidad": cantidad,
+            "costo_unitario": float(it.get("precio_unitario") or 0) or None,
+        })
+    if not insumos:
+        await kapso.enviar_texto(numero, "No pude leer renglones con cantidad para cargar al stock.")
+        return
+
+    datos = {"insumos_stock": insumos, "factura_url": url, "factura_path": path}
+
+    resumen = ["📦 *Voy a cargar al stock:*", ""]
+    for it in insumos[:6]:
+        linea = f"• {it['nombre']} — {_num(it['cantidad'])} {it['unidad']}"
+        if it.get("costo_unitario"):
+            linea += f" @ USD {_num(it['costo_unitario'])}"
+        resumen.append(linea)
+    if len(insumos) > 6:
+        resumen.append(f"_y {len(insumos) - 6} más_")
+    total = sum((it['cantidad'] * (it.get('costo_unitario') or 0)) for it in insumos)
+    if total > 0:
+        resumen.append("")
+        resumen.append(f"💰 *TOTAL: USD {_num(round(total, 2))}*")
+
+    await _kapso_pedir_campo(ident, numero, "k_stock_campo", datos,
+                             "\n".join(resumen) + "\n\n¿En qué campo (depósito) los guardo?")
+
+
+async def _kapso_stock_desde_archivo(ident: dict, numero: str, m) -> None:
+    """Foto o PDF de una factura → carga al STOCK (depósito) en vez de gasto."""
+    if not _wa_puede(ident, "insumos", "editar"):
+        await kapso.enviar_texto(numero,
+            "Tu usuario no tiene permiso para cargar insumos al stock.")
+        return
+    contenido = await kapso.descargar_media(m.media_url)
+    if not contenido:
+        await kapso.enviar_texto(numero, "No pude bajar el archivo. ¿Me lo reenviás?")
+        return
+    nombre_arch = m.media_nombre or ("factura.pdf" if m.es_pdf else "factura.jpg")
+    path = f"{ident['owner_id']}/{int(datetime.utcnow().timestamp())}_{nombre_arch}"
+    items = await _ocr_factura(contenido, m.media_tipo)
+    if not items:
+        await kapso.enviar_texto(numero,
+            "No pude leer los renglones del archivo. Cargalo a mano desde la app "
+            "(Insumos → Nuevo).")
+        return
+    url = await _sb_storage_subir("insumos-facturas", path, contenido, m.media_tipo)
+    await _kapso_flujo_stock_items(ident, numero, items, url, path)
+
+
+async def _kapso_guardar_stock_desde_factura(ident: dict, numero: str, datos: dict) -> None:
+    """Después de que el user eligió el campo (ubicación), inserta cada insumo
+    en stock_insumos. Reusa _wa_buscar_stock_existente para mergear si ya existe
+    una fila con el mismo nombre + ubicación."""
+    insumos = datos.get("insumos_stock") or []
+    campo_id = datos.get("campo_id")
+    campo_nombre = datos.get("campo_nombre") or ""
+    if not insumos or not campo_id:
+        await kapso.enviar_texto(numero, "Me faltan datos para cargar al stock.")
+        await _wa_clear_conv(numero)
+        return
+    ubicacion = campo_nombre.strip() or None
+    creados = []
+    sumados = []
+    for it in insumos:
+        existente = await _wa_buscar_stock_existente(ident, it["nombre"], ubicacion)
+        if existente:
+            stock_prev = float(existente.get("stock_actual") or 0)
+            stock_nuevo = stock_prev + it["cantidad"]
+            patch = {"stock_actual": stock_nuevo}
+            costo_prev = existente.get("costo_unitario")
+            costo_u = it.get("costo_unitario")
+            if costo_u is not None and costo_prev is not None and stock_prev > 0:
+                patch["costo_unitario"] = round(
+                    ((float(costo_prev) * stock_prev) + (costo_u * it["cantidad"])) / stock_nuevo,
+                    4)
+            elif costo_u is not None and costo_prev is None:
+                patch["costo_unitario"] = costo_u
+            await _sb_patch(f"stock_insumos?id=eq.{existente['id']}", patch)
+            sumados.append((it, stock_prev, stock_nuevo))
+        else:
+            payload = {
+                "owner_id": ident["owner_id"],
+                "nombre": it["nombre"],
+                "tipo": it["tipo"],
+                "unidad": it["unidad"],
+                "stock_actual": it["cantidad"],
+                "ubicacion": ubicacion,
+            }
+            if it.get("costo_unitario") is not None:
+                payload["costo_unitario"] = it["costo_unitario"]
+            if datos.get("factura_url"):
+                payload["factura_url"] = datos["factura_url"]
+                payload["factura_path"] = datos.get("factura_path")
+                payload["factura_tipo"] = "factura"
+            await _sb_post("stock_insumos", payload)
+            creados.append(it)
+    await _wa_clear_conv(numero)
+    partes = [f"✅ Stock cargado en *{campo_nombre}*:"]
+    for it in creados:
+        partes.append(f"• Nuevo: {_num(it['cantidad'])} {it['unidad']} de {it['nombre']}")
+    for it, prev, nuevo in sumados:
+        partes.append(f"• +{_num(it['cantidad'])} {it['unidad']} a {it['nombre']} "
+                      f"(antes {_num(prev)}, ahora {_num(nuevo)})")
+    await kapso.enviar_texto(numero, "\n".join(partes))
 
 
 async def _kapso_finalizar_gasto_multi(ident: dict, numero: str, datos: dict) -> None:
@@ -3659,6 +3803,37 @@ async def _kapso_flujo(ident: dict, numero: str, m, conv: dict) -> None:
         datos["flete"]["precio_por_tn_ars"] = precio_por_tn
         datos["flete"]["precio_flete_moneda"] = "ars"
         await _kapso_guardar_flete(ident, numero, datos)
+        return
+
+    if estado == "k_stock_campo":
+        campo = None
+        if accion.startswith("campo:"):
+            cid = accion.split(":", 1)[1]
+            campo = next((c for c in ident.get("campos", []) if c["id"] == cid), None)
+        if not campo:
+            campo = _buscar_campo(texto, ident.get("campos") or [])
+        if not campo:
+            await kapso.enviar_texto(numero, "No reconocí ese campo. Tocá uno de la lista de arriba.")
+            return
+        datos["campo_id"] = campo["id"]
+        datos["campo_nombre"] = campo["nombre"]
+        # Mostrar confirmación antes de guardar
+        insumos = datos.get("insumos_stock") or []
+        resumen = [f"📦 *Confirmar carga al stock de {campo['nombre']}:*", ""]
+        for it in insumos[:6]:
+            linea = f"• {it['nombre']} — {_num(it['cantidad'])} {it['unidad']}"
+            if it.get("costo_unitario"):
+                linea += f" @ USD {_num(it['costo_unitario'])}"
+            resumen.append(linea)
+        if len(insumos) > 6:
+            resumen.append(f"_y {len(insumos) - 6} más_")
+        total = sum((it['cantidad'] * (it.get('costo_unitario') or 0)) for it in insumos)
+        if total > 0:
+            resumen.append("")
+            resumen.append(f"💰 *TOTAL: USD {_num(round(total, 2))}*")
+        await _wa_set_conv(numero, "k_stock_confirmar", datos)
+        await kapso.enviar_botones(numero, "\n".join(resumen),
+            [("stock_ok", "✅ Cargar al stock"), ("stock_cancel", "❌ Cancelar")])
         return
 
     if estado in ("k_gasto_campo", "k_lluvia_campo"):
@@ -8680,7 +8855,7 @@ async def _kapso_procesar(m) -> None:
         return
 
     # Botones para elegir el tipo de un adjunto cuando no pudimos detectar.
-    if accion in ("adj_factura", "adj_cheque", "adj_cp"):
+    if accion in ("adj_factura", "adj_stock", "adj_cheque", "adj_cp"):
         conv_tmp = await _wa_get_conv(numero)
         datos_tmp = (conv_tmp or {}).get("datos_parciales") or {}
         if (conv_tmp or {}).get("estado") != "k_adjunto_tipo":
@@ -8722,6 +8897,19 @@ async def _kapso_procesar(m) -> None:
                 return
             await _kapso_flujo_factura_items(ident, numero, items, url_publica, path)
             return
+        if accion == "adj_stock":
+            if not _wa_puede(ident, "insumos", "editar"):
+                await kapso.enviar_texto(numero, "Tu usuario no tiene permiso para cargar insumos al stock.")
+                return
+            items = await _ocr_factura(contenido, mime)
+            url_publica = f"{_sb_url()}/storage/v1/object/public/insumos-facturas/{path}"
+            if not items:
+                await kapso.enviar_texto(numero,
+                    "No pude leer los renglones del archivo. Cargalo a mano desde la app "
+                    "(Insumos → Nuevo).")
+                return
+            await _kapso_flujo_stock_items(ident, numero, items, url_publica, path)
+            return
         if accion == "adj_cheque":
             await _kapso_procesar_ocr_pago(ident, numero, contenido, mime, nombre, path, "cheque")
             return
@@ -8742,6 +8930,20 @@ async def _kapso_procesar(m) -> None:
         else:
             await _wa_clear_conv(numero)
             await kapso.enviar_texto(numero, "Listo, no cargué el flete. 👌")
+        return
+
+    if accion in ("stock_ok", "stock_cancel"):
+        conv_tmp = await _wa_get_conv(numero)
+        datos_tmp = (conv_tmp or {}).get("datos_parciales") or {}
+        if (conv_tmp or {}).get("estado") != "k_stock_confirmar":
+            await kapso.enviar_texto(numero, "Ya no tengo esos insumos en memoria.")
+            await _wa_clear_conv(numero)
+            return
+        if accion == "stock_ok":
+            await _kapso_guardar_stock_desde_factura(ident, numero, datos_tmp)
+        else:
+            await _wa_clear_conv(numero)
+            await kapso.enviar_texto(numero, "Listo, no cargué nada al stock. 👌")
         return
 
     if accion in ("pago_ok", "pago_cancel"):
@@ -9032,7 +9234,8 @@ async def _kapso_procesar(m) -> None:
                               "k_tarea_adjunto",
                               "k_adjunto_tipo", "k_cp_confirmar",
                               "k_pago_confirmar", "k_estr_confirmar",
-                              "k_act_confirmar"}
+                              "k_act_confirmar", "k_stock_campo",
+                              "k_stock_confirmar"}
     if (conv and texto and m.tipo in ("text", "audio")
             and conv.get("estado") not in estados_edicion_activa
             and _texto_es_nueva_intencion(texto)):
