@@ -1467,8 +1467,11 @@ async def _kapso_procesar_ocr_activo(ident: dict, numero: str, contenido: bytes,
 
 
 async def _kapso_flujo_factura_items(ident: dict, numero: str, items: list,
-                                      url: str, path: str) -> None:
-    """Agrupa los items leídos por rubro, arma el resumen y pide campo."""
+                                      url: str, path: str,
+                                      campo_pre: dict | None = None) -> None:
+    """Agrupa los items leídos por rubro, arma el resumen y pide campo. Si
+    campo_pre viene (caption mencionaba un campo del user), lo pasa como
+    pre-elegido para saltar el '¿a qué campo?'."""
     # Un gasto por rubro: una factura con glifosato y urea son dos gastos
     # (herbicidas y fertilizantes), así cada uno cae en su rubro en la web.
     # Lo que no se pueda clasificar va a "otros".
@@ -1519,6 +1522,12 @@ async def _kapso_flujo_factura_items(ident: dict, numero: str, items: list,
         resumen.append("_Lo separo en " + ", ".join(
             f"{g['rubro'].capitalize()} USD {_num(g['total_de_usd'])}" for g in gastos) + "._")
 
+    # Si el caption mencionaba un campo, saltar la pregunta
+    if campo_pre:
+        datos["campo_id"] = campo_pre["id"]
+        datos["campo_nombre"] = campo_pre["nombre"]
+        await _kapso_guardar_gasto(ident, numero, datos)
+        return
     if await _kapso_pedir_campo(ident, numero, "k_gasto_campo", datos,
                                 "\n".join(resumen) + "\n\n¿A qué campo lo cargo?"):
         return
@@ -1539,6 +1548,7 @@ async def _kapso_gasto_desde_archivo(ident: dict, numero: str, m) -> None:
     nombre_arch = m.media_nombre or ("factura.pdf" if m.es_pdf else "factura.jpg")
     path = f"{ident['owner_id']}/{int(datetime.utcnow().timestamp())}_{nombre_arch}"
 
+    campo_pre = _buscar_campo(m.texto or "", ident.get("campos") or []) if m.texto else None
     items = await _ocr_factura(contenido, m.media_tipo)
     if not items:
         # No se pudo leer (o no tiene renglones de insumos): igual guardamos la
@@ -1556,7 +1566,7 @@ async def _kapso_gasto_desde_archivo(ident: dict, numero: str, m) -> None:
         return
 
     url = await _sb_storage_subir("insumos-facturas", path, contenido, m.media_tipo)
-    await _kapso_flujo_factura_items(ident, numero, items, url, path)
+    await _kapso_flujo_factura_items(ident, numero, items, url, path, campo_pre=campo_pre)
 
 
 def _unidad_de_item(unidad_txt: str) -> str:
@@ -1570,17 +1580,18 @@ def _unidad_de_item(unidad_txt: str) -> str:
 
 
 async def _kapso_flujo_stock_items(ident: dict, numero: str, items: list,
-                                    url: str, path: str) -> None:
+                                    url: str, path: str,
+                                    campo_pre: dict | None = None) -> None:
     """Agrupa los items para cargarlos al stock de un campo (ubicación).
-    Primero pide el campo. En la confirmación se insertan N filas en stock_insumos."""
-    # Armar la lista de insumos a cargar
+    Si campo_pre viene (porque el caption mencionaba un campo del user), salta la
+    pregunta y va directo a la confirmación. En la confirmación se insertan N
+    filas en stock_insumos."""
     insumos = []
     for it in items:
         if not it.get("nombre"):
             continue
         tipo_norm = _norm(str(it.get("tipo") or ""))
         tipo = tipo_norm if tipo_norm in RUBROS_FACTURA else "otros"
-        # stock_insumos.tipo no acepta "otros" en algunos usos, pero sí en el schema
         cantidad = float(it.get("cantidad") or 0)
         if cantidad <= 0:
             continue
@@ -1597,6 +1608,28 @@ async def _kapso_flujo_stock_items(ident: dict, numero: str, items: list,
 
     datos = {"insumos_stock": insumos, "factura_url": url, "factura_path": path}
 
+    # Si el user ya dijo el campo en el caption, saltar la pregunta y confirmar
+    if campo_pre:
+        datos["campo_id"] = campo_pre["id"]
+        datos["campo_nombre"] = campo_pre["nombre"]
+        resumen = [f"📦 *Confirmar carga al stock de {campo_pre['nombre']}:*", ""]
+        for it in insumos[:6]:
+            linea = f"• {it['nombre']} — {_num(it['cantidad'])} {it['unidad']}"
+            if it.get("costo_unitario"):
+                linea += f" @ USD {_num(it['costo_unitario'])}"
+            resumen.append(linea)
+        if len(insumos) > 6:
+            resumen.append(f"_y {len(insumos) - 6} más_")
+        total = sum((it['cantidad'] * (it.get('costo_unitario') or 0)) for it in insumos)
+        if total > 0:
+            resumen.append("")
+            resumen.append(f"💰 *TOTAL: USD {_num(round(total, 2))}*")
+        await _wa_set_conv(numero, "k_stock_confirmar", datos)
+        await kapso.enviar_botones(numero, "\n".join(resumen),
+            [("stock_ok", "✅ Cargar al stock"), ("stock_cancel", "❌ Cancelar")])
+        return
+
+    # Si no, mostrar el resumen y pedir el campo
     resumen = ["📦 *Voy a cargar al stock:*", ""]
     for it in insumos[:6]:
         linea = f"• {it['nombre']} — {_num(it['cantidad'])} {it['unidad']}"
@@ -1615,7 +1648,9 @@ async def _kapso_flujo_stock_items(ident: dict, numero: str, items: list,
 
 
 async def _kapso_stock_desde_archivo(ident: dict, numero: str, m) -> None:
-    """Foto o PDF de una factura → carga al STOCK (depósito) en vez de gasto."""
+    """Foto o PDF de una factura → carga al STOCK (depósito) en vez de gasto.
+    Si el caption ya menciona un campo del user ('...en campo erlicher', 'depositado
+    en la paz'), lo usa directamente y va a la confirmación sin preguntar."""
     if not _wa_puede(ident, "insumos", "editar"):
         await kapso.enviar_texto(numero,
             "Tu usuario no tiene permiso para cargar insumos al stock.")
@@ -1633,7 +1668,9 @@ async def _kapso_stock_desde_archivo(ident: dict, numero: str, m) -> None:
             "(Insumos → Nuevo).")
         return
     url = await _sb_storage_subir("insumos-facturas", path, contenido, m.media_tipo)
-    await _kapso_flujo_stock_items(ident, numero, items, url, path)
+    # Si el caption menciona un campo, lo pasamos pre-elegido para saltear la pregunta
+    campo_pre = _buscar_campo(m.texto or "", ident.get("campos") or []) if m.texto else None
+    await _kapso_flujo_stock_items(ident, numero, items, url, path, campo_pre=campo_pre)
 
 
 async def _kapso_guardar_stock_desde_factura(ident: dict, numero: str, datos: dict) -> None:
